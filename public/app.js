@@ -4,6 +4,8 @@ const STORAGE_KEY = 'peer-review-display-name';
 
 const state = {
   name: localStorage.getItem(STORAGE_KEY) || '',
+  /** When true (Grok Build / Cursor hosting), display names are claimed server-side. */
+  authRequired: false,
   document: null,
   activeSheet: null,
   selection: null, // { row, col, scope: 'cell'|'row' }
@@ -373,18 +375,26 @@ async function claimDisplayName(name) {
   return body.name || name;
 }
 
+async function enterWithName(name) {
+  if (state.authRequired) {
+    const claimed = await claimDisplayName(name);
+    state.name = claimed;
+  } else {
+    state.name = name;
+  }
+  localStorage.setItem(STORAGE_KEY, state.name);
+  showApp();
+}
+
 el.nameForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   const name = el.displayName.value.trim();
   if (!name) return;
   el.nameForm.querySelector('button[type="submit"]')?.setAttribute('disabled', 'disabled');
   try {
-    const claimed = await claimDisplayName(name);
-    state.name = claimed;
-    localStorage.setItem(STORAGE_KEY, claimed);
-    showApp();
+    await enterWithName(name);
   } catch (err) {
-    alert(err.message || 'Could not claim display name');
+    alert(err.message || 'Could not set display name');
   } finally {
     el.nameForm.querySelector('button[type="submit"]')?.removeAttribute('disabled');
   }
@@ -422,6 +432,7 @@ el.commentSubmit.addEventListener('click', async () => {
 
   const scope = el.commentRowScope.checked ? 'row' : 'cell';
   const payload = {
+    author: state.name,
     sheet: sheet.name,
     scope,
     row: sel.row,
@@ -471,6 +482,7 @@ el.suggestionSubmit.addEventListener('click', async () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        author: state.name,
         sheet: sheet.name,
         row: sel.row,
         text,
@@ -513,22 +525,35 @@ el.fileInput.addEventListener('change', async () => {
   }
 });
 
-// Boot — re-claim a stored name when possible so comments bind to this viewer.
+// Boot: self-host uses typed name only; Cursor hosting re-claims against identity.
 (async function boot() {
+  let me = { authRequired: false };
+  try {
+    me = await fetch('/api/me', { cache: 'no-store' }).then((r) => r.json());
+    state.authRequired = Boolean(me.authRequired);
+  } catch (err) {
+    console.error(err);
+    state.authRequired = false;
+  }
+
   if (!state.name) {
     showGate();
     return;
   }
+
+  if (!state.authRequired) {
+    showApp();
+    return;
+  }
+
   try {
-    const me = await fetch('/api/me', { cache: 'no-store' }).then((r) => r.json());
     if (me.claimedName) {
       state.name = me.claimedName;
       localStorage.setItem(STORAGE_KEY, me.claimedName);
       showApp();
       return;
     }
-    await claimDisplayName(state.name);
-    showApp();
+    await enterWithName(state.name);
   } catch (err) {
     console.error(err);
     showGate();

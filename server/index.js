@@ -44,15 +44,30 @@ async function identityApi() {
 }
 
 /**
+ * True on Grok Build / Cursor-hosted apps (platform sets CURSOR_APP_ID or VERCEL).
+ * Self-hosted intranet leaves these unset and stays name-only with no auth gate.
+ */
+function isCursorHosted() {
+  const appId =
+    typeof process.env.CURSOR_APP_ID === 'string'
+      ? process.env.CURSOR_APP_ID.trim()
+      : '';
+  const vercel =
+    typeof process.env.VERCEL === 'string' ? process.env.VERCEL.trim() : '';
+  return appId !== '' || vercel !== '';
+}
+
+/**
  * Require a verified signed-in viewer (person). Writes 401/403 and returns null on failure.
+ * Only used when isCursorHosted().
  */
 async function requirePerson(req, res) {
   const { getIdentity } = await identityApi();
   const identity = await getIdentity(req);
-  if (!identity.verified) {
+  if (!identity.verified || identity.simulated) {
     sendJson(res, 401, {
       error: 'Sign-in required',
-      reason: identity.reason,
+      reason: identity.verified ? 'simulated_identity' : identity.reason,
     });
     return null;
   }
@@ -61,6 +76,27 @@ async function requirePerson(req, res) {
     return null;
   }
   return identity;
+}
+
+/**
+ * Hosted: require a real person identity (null if response already sent).
+ * Self-host: { hosted: false } with no auth.
+ */
+async function hostedGate(req, res) {
+  if (!isCursorHosted()) return { hosted: false, identity: null };
+  const identity = await requirePerson(req, res);
+  if (!identity) return null;
+  return { hosted: true, identity };
+}
+
+function authorFromBody(body) {
+  const author = String(body.author || '').trim().slice(0, 80);
+  if (!author) {
+    const err = new Error('author is required');
+    err.status = 400;
+    throw err;
+  }
+  return author;
 }
 
 async function loadDocument(force) {
@@ -243,10 +279,20 @@ function pathnameOf(req) {
 
 async function handleApi(req, res, pathname) {
   if (req.method === 'GET' && pathname === '/api/me') {
+    if (!isCursorHosted()) {
+      sendJson(res, 200, {
+        authRequired: false,
+        verified: false,
+        name: null,
+        claimedName: null,
+      });
+      return;
+    }
     const { getIdentity } = await identityApi();
     const identity = await getIdentity(req);
-    if (!identity.verified || identity.kind === 'key') {
+    if (!identity.verified || identity.kind === 'key' || identity.simulated) {
       sendJson(res, 200, {
+        authRequired: true,
         verified: false,
         name: null,
         claimedName: null,
@@ -254,22 +300,37 @@ async function handleApi(req, res, pathname) {
       return;
     }
     sendJson(res, 200, {
+      authRequired: true,
       verified: true,
       name: identity.name || '',
       claimedName: store.getReviewerName(identity.sub),
-      simulated: Boolean(identity.simulated),
+      simulated: false,
     });
     return;
   }
 
   if (req.method === 'POST' && pathname === '/api/reviewer') {
+    if (!isCursorHosted()) {
+      // Self-host: typed name only; no server-side claim registry.
+      try {
+        const raw = await readBody(req, 8 * 1024);
+        const body = JSON.parse(raw.toString('utf8'));
+        const name = authorFromBody(body);
+        sendJson(res, 200, { name, authRequired: false });
+      } catch (err) {
+        sendJson(res, err.status || 400, {
+          error: err.message || 'Could not set name',
+        });
+      }
+      return;
+    }
     const identity = await requirePerson(req, res);
     if (!identity) return;
     try {
       const raw = await readBody(req, 8 * 1024);
       const body = JSON.parse(raw.toString('utf8'));
       const name = store.claimReviewerName(identity.sub, body.name);
-      sendJson(res, 200, { name, sub: identity.sub });
+      sendJson(res, 200, { name, sub: identity.sub, authRequired: true });
     } catch (err) {
       sendJson(res, err.status || 400, {
         error: err.message || 'Could not claim name',
@@ -302,20 +363,22 @@ async function handleApi(req, res, pathname) {
   }
 
   if (req.method === 'POST' && pathname === '/api/upload') {
-    const identity = await requirePerson(req, res);
-    if (!identity) return;
+    const gate = await hostedGate(req, res);
+    if (gate === null) return;
     try {
-      const meta = store.loadMeta();
-      if (
-        store.hasWorkbook() &&
-        meta.uploaderSub &&
-        meta.uploaderSub !== identity.sub
-      ) {
-        sendJson(res, 403, {
-          error:
-            'Only the person who uploaded the current workbook can replace it',
-        });
-        return;
+      if (gate.hosted) {
+        const meta = store.loadMeta();
+        if (
+          store.hasWorkbook() &&
+          meta.uploaderSub &&
+          meta.uploaderSub !== gate.identity.sub
+        ) {
+          sendJson(res, 403, {
+            error:
+              'Only the person who uploaded the current workbook can replace it',
+          });
+          return;
+        }
       }
 
       const raw = await readBody(req, MAX_UPLOAD_BYTES);
@@ -332,7 +395,7 @@ async function handleApi(req, res, pathname) {
         buffer,
         filename,
         parsed.sheets.map((s) => ({ name: s.name })),
-        identity.sub
+        gate.hosted ? gate.identity.sub : null
       );
       const doc = await loadDocument(true);
       broadcast({ type: 'document', document: doc });
@@ -345,19 +408,27 @@ async function handleApi(req, res, pathname) {
   }
 
   if (req.method === 'POST' && pathname === '/api/comments') {
-    const identity = await requirePerson(req, res);
-    if (!identity) return;
+    const gate = await hostedGate(req, res);
+    if (gate === null) return;
     try {
-      const author = store.getReviewerName(identity.sub);
-      if (!author) {
-        sendJson(res, 400, {
-          error: 'Claim a display name before commenting',
-        });
-        return;
-      }
-
       const raw = await readBody(req, 64 * 1024);
       const body = JSON.parse(raw.toString('utf8'));
+
+      let author;
+      let authorSub = null;
+      if (gate.hosted) {
+        author = store.getReviewerName(gate.identity.sub);
+        if (!author) {
+          sendJson(res, 400, {
+            error: 'Claim a display name before commenting',
+          });
+          return;
+        }
+        authorSub = gate.identity.sub;
+      } else {
+        author = authorFromBody(body);
+      }
+
       const sheet = String(body.sheet || '').trim();
       const text = String(body.text || '').trim().slice(0, 4000);
       const scope = body.scope === 'row' ? 'row' : 'cell';
@@ -382,7 +453,7 @@ async function handleApi(req, res, pathname) {
       const comment = {
         id: newId(),
         author,
-        authorSub: identity.sub,
+        authorSub,
         sheet,
         scope,
         row,
@@ -395,25 +466,35 @@ async function handleApi(req, res, pathname) {
       broadcast({ type: 'comment', comment });
       sendJson(res, 201, comment);
     } catch (err) {
-      sendJson(res, 400, { error: err.message || 'Invalid comment' });
+      sendJson(res, err.status || 400, {
+        error: err.message || 'Invalid comment',
+      });
     }
     return;
   }
 
   if (req.method === 'POST' && pathname === '/api/suggestions') {
-    const identity = await requirePerson(req, res);
-    if (!identity) return;
+    const gate = await hostedGate(req, res);
+    if (gate === null) return;
     try {
-      const author = store.getReviewerName(identity.sub);
-      if (!author) {
-        sendJson(res, 400, {
-          error: 'Claim a display name before suggesting',
-        });
-        return;
-      }
-
       const raw = await readBody(req, 64 * 1024);
       const body = JSON.parse(raw.toString('utf8'));
+
+      let author;
+      let authorSub = null;
+      if (gate.hosted) {
+        author = store.getReviewerName(gate.identity.sub);
+        if (!author) {
+          sendJson(res, 400, {
+            error: 'Claim a display name before suggesting',
+          });
+          return;
+        }
+        authorSub = gate.identity.sub;
+      } else {
+        author = authorFromBody(body);
+      }
+
       const sheet = String(body.sheet || '').trim();
       const text = String(body.text || '').trim().slice(0, 4000);
       const row = Number(body.row);
@@ -428,7 +509,7 @@ async function handleApi(req, res, pathname) {
       const suggestion = {
         id: newId(),
         author,
-        authorSub: identity.sub,
+        authorSub,
         sheet,
         row,
         text,
@@ -439,7 +520,9 @@ async function handleApi(req, res, pathname) {
       broadcast({ type: 'suggestion', suggestion, document: doc });
       sendJson(res, 201, { suggestion, document: doc });
     } catch (err) {
-      sendJson(res, 400, { error: err.message || 'Invalid suggestion' });
+      sendJson(res, err.status || 400, {
+        error: err.message || 'Invalid suggestion',
+      });
     }
     return;
   }
