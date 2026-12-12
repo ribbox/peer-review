@@ -34,6 +34,16 @@ Open **http://localhost:3847** (override with `PORT=8080 npm start`).
 
 On first start, if no workbook is stored yet, the server builds a sample workbook from inspectable `sample/sample-data.json`.
 
+### Docker (corporate self-host)
+
+Requires Docker 20.10+ and Compose v2. Builds the Node HTTP + WebSocket server (not the Grok Build Next host):
+
+```bash
+docker compose up --build -d
+```
+
+Open **http://127.0.0.1:3847**. Workbook bytes and reviews persist in the `peer-review-data` volume (`/app/data` in the container). Override the published port with Compose port mapping if needed. Image sets `PEER_REVIEW_SELF_HOST=1` so the container stays in name-only intranet mode.
+
 ### Grok Build / Next hosting
 
 Published apps use Next.js App Router API routes (`app/api/*`) plus Postgres (`cursor-app.json`). Locally you can exercise that path with:
@@ -76,6 +86,8 @@ Excel: one row per comment; if several suggestions share the row, extra rows rep
   public/          Static UI (no CDN)
   sample/          Sample workbook
   data/            Runtime persistence (created on start; gitignored)
+  Dockerfile       Multi-stage image for corporate self-host
+  compose.yaml     Local/intranet Compose stack + data volume
   node_modules/    Vendored dependencies
   package.json
 ```
