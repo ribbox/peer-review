@@ -38,10 +38,24 @@ On first start, if no workbook is stored yet, the server seeds `sample/sample-re
 
 1. Enter a **display name** (stored in the browser for convenience).
 2. **Upload** a `.xlsx` (or use the seeded sample). Sheets appear as tabs; the grid is read-only.
-3. Click a **cell** or row number to select. Post a **comment** (cell or entire row). Everyone connected sees it over WebSockets.
+3. Click a **cell** or row number to select. Post a **comment** (cell or entire row) and pick a category: **`@min`** (minor), **`@maj`** (major), or **`@cmt`** (comment). Everyone connected sees category + text over WebSockets.
 4. Add a **suggestion** for the selected row — it lands in the trailing **Suggestions** column with your name, and updates live for all clients.
 5. Workbook bytes, comments, and suggestions persist under `data/` on the server so all reviewers share one document.
 6. **Download** exports the current grid (including the suggestions column).
+7. **Export review** downloads comments with suggestions nested under each comment (same sheet + row), as JSON or Excel.
+
+## Exporting comments & suggestions
+
+Use **Export review** in the top bar (appears once there is review activity), or call the API directly:
+
+| Format | URL | Use when |
+|--------|-----|----------|
+| JSON | `/api/export?format=json` | Automation, archives, tooling |
+| Excel | `/api/export?format=xlsx` | Spreadsheet handoff in corporate workflows |
+
+JSON shape: each entry in `comments[]` includes `category` (`@min` / `@maj` / `@cmt`), comment fields, and a nested `suggestions[]` for that sheet + row. Suggestions on a row with no comments appear as `suggestionOnly` entries so they stay associated in the same list (never a disconnected top-level suggestions dump).
+
+Excel: one row per comment; if several suggestions share the row, extra rows repeat under that comment with suggestion columns filled.
 
 ## Project layout
 
@@ -61,9 +75,10 @@ On first start, if no workbook is stored yet, the server seeds `sample/sample-re
 |--------|------|---------|
 | GET | `/api/document` | Current workbook model + comments + suggestions |
 | POST | `/api/upload` | Multipart `.xlsx` upload (`file` field) |
-| POST | `/api/comments` | Add a cell/row comment |
+| POST | `/api/comments` | Add a cell/row comment (`category`: `min` / `maj` / `cmt`) |
 | POST | `/api/suggestions` | Add/replace a row suggestion for the author |
 | GET | `/api/download` | Download workbook with suggestions column |
+| GET | `/api/export?format=json\|xlsx` | Export comments with nested suggestions |
 | WS | `/ws` | Live document / comment / suggestion / presence |
 
 ## Notes

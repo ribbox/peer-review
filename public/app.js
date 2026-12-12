@@ -21,11 +21,15 @@ const el = {
   connStatus: document.getElementById('conn-status'),
   fileInput: document.getElementById('file-input'),
   downloadLink: document.getElementById('download-link'),
+  exportMenu: document.getElementById('export-menu'),
+  exportToggle: document.getElementById('export-toggle'),
+  exportDropdown: document.getElementById('export-dropdown'),
   changeName: document.getElementById('change-name'),
   sheetTabs: document.getElementById('sheet-tabs'),
   emptyState: document.getElementById('empty-state'),
   sheetGrid: document.getElementById('sheet-grid'),
   selectionLabel: document.getElementById('selection-label'),
+  commentCategory: document.getElementById('comment-category'),
   commentText: document.getElementById('comment-text'),
   commentRowScope: document.getElementById('comment-row-scope'),
   commentSubmit: document.getElementById('comment-submit'),
@@ -33,6 +37,25 @@ const el = {
   suggestionSubmit: document.getElementById('suggestion-submit'),
   commentList: document.getElementById('comment-list'),
 };
+
+const CATEGORY_META = {
+  min: { tag: '@min', label: 'Minor' },
+  maj: { tag: '@maj', label: 'Major' },
+  cmt: { tag: '@cmt', label: 'Comment' },
+};
+
+function selectedCategory() {
+  const input = el.commentCategory.querySelector(
+    'input[name="comment-category"]:checked'
+  );
+  return (input && input.value) || 'cmt';
+}
+
+function categoryInfo(raw) {
+  let key = String(raw || 'cmt').trim().toLowerCase();
+  if (key.startsWith('@')) key = key.slice(1);
+  return CATEGORY_META[key] || CATEGORY_META.cmt;
+}
 
 function showApp() {
   el.gate.hidden = true;
@@ -79,6 +102,7 @@ function connectWs() {
     } else if (msg.type === 'comment' && msg.comment) {
       if (!state.document) return;
       state.document.comments = [...(state.document.comments || []), msg.comment];
+      el.exportMenu.hidden = false;
       renderGrid();
       renderComments();
     } else if (msg.type === 'suggestion' && msg.document) {
@@ -126,6 +150,7 @@ function applyDocument(doc) {
     ? doc.filename || 'Workbook'
     : 'No document';
   el.downloadLink.hidden = !doc.hasDocument;
+  el.exportMenu.hidden = !(doc.comments?.length || doc.suggestions?.length);
   renderTabs();
   renderGrid();
   updateSidePanel();
@@ -278,6 +303,7 @@ function updateSidePanel() {
   const enabled = Boolean(sheet && sel);
 
   el.commentText.disabled = !enabled;
+  el.commentCategory.disabled = !enabled;
   el.commentRowScope.disabled = !enabled;
   el.commentSubmit.disabled = !enabled;
   el.suggestionText.disabled = !enabled;
@@ -328,11 +354,20 @@ function renderComments() {
     .slice()
     .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
     .forEach((c) => {
+      const info = categoryInfo(c.category || c.categoryTag);
       const li = document.createElement('li');
+      li.dataset.category = info.tag.slice(1);
       const meta = document.createElement('div');
       meta.className = 'meta';
       const who = document.createElement('span');
-      who.textContent = c.author;
+      who.className = 'who';
+      const badge = document.createElement('span');
+      badge.className = `cat-badge cat-${info.tag.slice(1)}`;
+      badge.textContent = info.tag;
+      badge.title = info.label;
+      const author = document.createElement('span');
+      author.textContent = c.author;
+      who.append(badge, author);
       const when = document.createElement('span');
       when.textContent =
         c.scope === 'row'
@@ -406,6 +441,7 @@ el.commentSubmit.addEventListener('click', async () => {
     scope,
     row: sel.row,
     col: scope === 'cell' ? sel.col : null,
+    category: selectedCategory(),
     text,
   };
 
@@ -432,6 +468,7 @@ el.commentSubmit.addEventListener('click', async () => {
       seen.add(c.id);
       return true;
     });
+    el.exportMenu.hidden = false;
     renderGrid();
     renderComments();
   } finally {
@@ -464,10 +501,29 @@ el.suggestionSubmit.addEventListener('click', async () => {
     }
     const body = await res.json();
     if (body.document) applyDocument(body.document);
+    el.exportMenu.hidden = false;
     el.suggestionText.value = '';
   } finally {
     updateSidePanel();
   }
+});
+
+el.exportToggle.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const open = el.exportDropdown.hidden;
+  el.exportDropdown.hidden = !open;
+  el.exportToggle.setAttribute('aria-expanded', String(open));
+});
+
+document.addEventListener('click', () => {
+  if (!el.exportDropdown.hidden) {
+    el.exportDropdown.hidden = true;
+    el.exportToggle.setAttribute('aria-expanded', 'false');
+  }
+});
+
+el.exportDropdown.addEventListener('click', (e) => {
+  e.stopPropagation();
 });
 
 el.fileInput.addEventListener('change', async () => {
