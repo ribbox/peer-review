@@ -46,7 +46,7 @@ Compose publishes **`3847:3847`** on all host interfaces. Open **http://localhos
 
 #### Reverse proxy under a subpath (Caddy)
 
-Asset, API, and WebSocket URLs are **relative** (resolved via `<base href>`). Behind Caddy `handle_path` (prefix stripped before the container), set the public prefix so the browser still requests `/peer/...`:
+Asset, API, and WebSocket URLs are **relative**. Behind Caddy `handle_path` (prefix stripped before the container), set the public prefix so the server injects `<base href="/peer/">` and the browser still requests `/peer/...`:
 
 ```bash
 PEER_REVIEW_BASE_PATH=/peer npm start
@@ -62,7 +62,7 @@ handle_path /peer* {
 }
 ```
 
-Leave `PEER_REVIEW_BASE_PATH` unset (or empty) when serving at the site root.
+Leave `PEER_REVIEW_BASE_PATH` unset (or empty) when serving at the site root — no `<base>` tag is injected then, so relatives resolve from the page URL.
 
 ### Grok Build / Next hosting
 
