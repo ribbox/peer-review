@@ -26,11 +26,15 @@ const MAX_WS_CONNECTIONS = 100;
 const MAX_WS_MESSAGE_BYTES = 8 * 1024;
 const WRITE_RATE_WINDOW_MS = 60_000;
 const WRITE_RATE_MAX = 60;
+const UPLOAD_RATE_WINDOW_MS = 60_000;
+const UPLOAD_RATE_MAX = 6;
 const EXPORT_RATE_WINDOW_MS = 60_000;
 const EXPORT_RATE_MAX = 12;
 
 /** @type {Map<string, { start: number, count: number }>} */
 const writeBuckets = new Map();
+/** @type {Map<string, { start: number, count: number }>} */
+const uploadBuckets = new Map();
 /** @type {Map<string, { start: number, count: number }>} */
 const exportBuckets = new Map();
 
@@ -74,6 +78,16 @@ function assertWriteRate(key) {
   );
 }
 
+function assertUploadRate(key) {
+  assertRate(
+    uploadBuckets,
+    key,
+    UPLOAD_RATE_WINDOW_MS,
+    UPLOAD_RATE_MAX,
+    'Too many uploads; try again shortly'
+  );
+}
+
 function assertExportRate(key) {
   assertRate(
     exportBuckets,
@@ -82,6 +96,24 @@ function assertExportRate(key) {
     EXPORT_RATE_MAX,
     'Too many downloads; try again shortly'
   );
+}
+
+/** Hosted: only the current workbook uploader may manage ownership / wipe review. */
+function assertHostedOwner(identity, actionLabel) {
+  const meta = store.loadMeta();
+  if (!meta.uploaderSub) {
+    const err = new Error(
+      `No workbook owner is set; only the uploader can ${actionLabel}`
+    );
+    err.status = 403;
+    throw err;
+  }
+  if (meta.uploaderSub !== identity.sub) {
+    const err = new Error(`Only the workbook owner can ${actionLabel}`);
+    err.status = 403;
+    throw err;
+  }
+  return meta;
 }
 
 function invalidateExportCaches() {
@@ -445,8 +477,10 @@ async function handleApi(req, res, pathname) {
   }
 
   if (req.method === 'GET' && pathname === '/api/download') {
+    const gate = await hostedGate(req, res);
+    if (gate === null) return;
     try {
-      assertExportRate(clientKey(req, null));
+      assertExportRate(clientKey(req, gate.identity));
       if (!store.hasWorkbook()) {
         sendJson(res, 404, { error: 'No document uploaded' });
         return;
@@ -478,8 +512,10 @@ async function handleApi(req, res, pathname) {
   }
 
   if (req.method === 'GET' && pathname === '/api/export') {
+    const gate = await hostedGate(req, res);
+    if (gate === null) return;
     try {
-      assertExportRate(clientKey(req, null));
+      assertExportRate(clientKey(req, gate.identity));
       const meta = store.loadMeta();
       const exportDoc = buildExportDocument(meta);
       // Never leak authorSub in export payloads either.
@@ -546,10 +582,17 @@ async function handleApi(req, res, pathname) {
       });
       return;
     }
-    // Any signed-in person can release ownership so an absent first uploader
-    // (including after sample seed) cannot permanently lock out the team.
-    store.releaseUploadOwner();
-    sendJson(res, 200, { released: true, uploaderSub: null });
+    try {
+      assertWriteRate(clientKey(req, gate.identity));
+      // Only the current uploader may clear ownership (hand-off).
+      assertHostedOwner(gate.identity, 'release upload ownership');
+      store.releaseUploadOwner();
+      sendJson(res, 200, { released: true, uploaderSub: null });
+    } catch (err) {
+      sendJson(res, err.status || 400, {
+        error: err.message || 'Could not release ownership',
+      });
+    }
     return;
   }
 
@@ -559,16 +602,8 @@ async function handleApi(req, res, pathname) {
     try {
       assertWriteRate(clientKey(req, gate.identity));
       if (gate.hosted) {
-        const meta = store.loadMeta();
-        // Unowned (sample / after release): any signed-in person may clear.
-        // Owned: only the uploader (or release ownership first).
-        if (meta.uploaderSub && meta.uploaderSub !== gate.identity.sub) {
-          sendJson(res, 403, {
-            error:
-              'Only the workbook owner can clear review data (or POST /api/release-upload first)',
-          });
-          return;
-        }
+        // Hosted: only the workbook owner may wipe everyone's review data.
+        assertHostedOwner(gate.identity, 'clear review data');
       }
       store.clearReviewData();
       invalidateExportCaches();
@@ -587,10 +622,11 @@ async function handleApi(req, res, pathname) {
     const gate = await hostedGate(req, res);
     if (gate === null) return;
     try {
+      assertUploadRate(clientKey(req, gate.identity));
       if (gate.hosted) {
         const meta = store.loadMeta();
-        // Unowned workbook (sample seed or after release): any signed-in
-        // person may replace. Owned: only the current uploader.
+        // Unowned sample: first signed-in uploader claims ownership.
+        // Owned: only that uploader may replace (they may release first).
         if (
           store.hasWorkbook() &&
           meta.uploaderSub &&
@@ -598,7 +634,7 @@ async function handleApi(req, res, pathname) {
         ) {
           sendJson(res, 403, {
             error:
-              'Only the person who uploaded the current workbook can replace it. Another teammate can POST /api/release-upload first.',
+              'Only the person who uploaded the current workbook can replace it. The owner can POST /api/release-upload to hand it off.',
           });
           return;
         }

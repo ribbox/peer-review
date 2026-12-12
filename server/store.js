@@ -10,6 +10,18 @@ const WORKBOOK_PATH = path.join(DATA_DIR, 'workbook.xlsx');
 
 const MAX_COMMENTS = 2_000;
 const MAX_SUGGESTIONS = 2_000;
+/** Per-reviewer caps so one account cannot exhaust the shared pool. */
+const MAX_COMMENTS_PER_AUTHOR = 100;
+const MAX_SUGGESTIONS_PER_AUTHOR = 100;
+
+function authorBucketKey(item) {
+  if (item && typeof item.authorSub === 'string' && item.authorSub) {
+    return `sub:${item.authorSub}`;
+  }
+  return `name:${String((item && item.author) || '')
+    .trim()
+    .toLowerCase()}`;
+}
 
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
@@ -136,6 +148,15 @@ function addComment(comment) {
     err.status = 429;
     throw err;
   }
+  const key = authorBucketKey(comment);
+  const mine = meta.comments.filter((c) => authorBucketKey(c) === key).length;
+  if (mine >= MAX_COMMENTS_PER_AUTHOR) {
+    const err = new Error(
+      `Your comment limit reached (max ${MAX_COMMENTS_PER_AUTHOR} per reviewer)`
+    );
+    err.status = 429;
+    throw err;
+  }
   meta.comments.push(comment);
   saveMeta(meta);
   return comment;
@@ -156,6 +177,16 @@ function addSuggestion(suggestion) {
   );
   if (next.length >= MAX_SUGGESTIONS) {
     const err = new Error(`Suggestion limit reached (max ${MAX_SUGGESTIONS})`);
+    err.status = 429;
+    throw err;
+  }
+  const key = authorBucketKey(suggestion);
+  // Count remaining suggestions for this author after the replace filter.
+  const mine = next.filter((s) => authorBucketKey(s) === key).length;
+  if (mine >= MAX_SUGGESTIONS_PER_AUTHOR) {
+    const err = new Error(
+      `Your suggestion limit reached (max ${MAX_SUGGESTIONS_PER_AUTHOR} per reviewer)`
+    );
     err.status = 429;
     throw err;
   }
@@ -205,6 +236,8 @@ module.exports = {
   DATA_DIR,
   MAX_COMMENTS,
   MAX_SUGGESTIONS,
+  MAX_COMMENTS_PER_AUTHOR,
+  MAX_SUGGESTIONS_PER_AUTHOR,
   loadMeta,
   saveMeta,
   hasWorkbook,
