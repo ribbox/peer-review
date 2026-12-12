@@ -86,7 +86,7 @@ Excel: one row per comment; if several suggestions share the row, extra rows rep
 |--------|------|---------|
 | GET | `/api/document` | Current workbook model + comments + suggestions |
 | POST | `/api/upload` | Multipart `.xlsx` upload (`file` field); clears review data |
-| POST | `/api/release-upload` | Hosted: owner-only — clear ownership so another viewer can claim via upload |
+| POST | `/api/release-upload` | Disabled on hosted (ownership is not transferable) |
 | POST | `/api/clear-review` | Clear comments/suggestions (hosted: owner-only) |
 | POST | `/api/comments` | Add a cell/row comment (`category`: `min` / `maj` / `cmt`) |
 | POST | `/api/suggestions` | Add/replace a row suggestion for the author |
@@ -101,7 +101,7 @@ Excel: one row per comment; if several suggestions share the row, extra rows rep
 | Corporate self-host | `CURSOR_APP_ID` and `VERCEL` unset | Typed display name only |
 | Grok Build / Cursor hosted | `CURSOR_APP_ID` or `VERCEL` set | Signed-in Cursor viewer required for writes and `/ws` |
 
-On hosted apps, the first person to replace the seeded sample owns further uploads. Only that owner can replace the workbook, clear review data, or `POST /api/release-upload` to hand ownership off. Self-host never sets upload ownership.
+On hosted apps there is no seeded sample (empty until someone uploads). With Cursor sign-in, the first uploader owns replace/clear rights; ownership cannot be released. On a public host without a person identity, the first upload is one-shot and then locked. Self-host keeps the sample seed and name-only access with no ownership lock.
 
 ## Notes
 
