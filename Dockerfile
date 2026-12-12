@@ -16,7 +16,8 @@ FROM deps AS dev
 WORKDIR /app
 ENV NODE_ENV=development \
     PEER_REVIEW_SELF_HOST=1 \
-    PORT=3847
+    PORT=3847 \
+    HOST=0.0.0.0
 COPY --link package.json package-lock.json ./
 COPY --link server ./server
 COPY --link public ./public
@@ -30,7 +31,8 @@ FROM node:22-bookworm-slim AS production
 WORKDIR /app
 ENV NODE_ENV=production \
     PEER_REVIEW_SELF_HOST=1 \
-    PORT=3847
+    PORT=3847 \
+    HOST=0.0.0.0
 
 RUN groupadd --system --gid 1001 appgroup \
   && useradd --system --uid 1001 --gid appgroup \

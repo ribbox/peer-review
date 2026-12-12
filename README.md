@@ -30,7 +30,7 @@ cd peer-review
 npm start
 ```
 
-Open **http://localhost:3847** (override with `PORT=8080 npm start`).
+Open **http://localhost:3847** (override with `PORT=8080 npm start`). The server binds **`0.0.0.0`** by default so other machines on the LAN can use `http://<host-ip>:3847` (for example `http://192.168.4.10:3847`). Override the bind address with `HOST` or `LISTEN_HOST` if needed.
 
 On first start, if no workbook is stored yet, the server builds a sample workbook from inspectable `sample/sample-data.json`.
 
@@ -42,7 +42,7 @@ Requires Docker 20.10+ and Compose v2. Builds the Node HTTP + WebSocket server (
 docker compose up --build -d
 ```
 
-Open **http://127.0.0.1:3847**. Workbook bytes and reviews persist in the `peer-review-data` volume (`/app/data` in the container). Override the published port with Compose port mapping if needed. Image sets `PEER_REVIEW_SELF_HOST=1` so the container stays in name-only intranet mode.
+Compose publishes **`3847:3847`** on all host interfaces. Open **http://localhost:3847** on the Docker host, or `http://<host-lan-ip>:3847` from another device on the same network (for example `http://192.168.4.10:3847`). Workbook bytes and reviews persist in the `peer-review-data` volume (`/app/data` in the container). Override the published port with Compose port mapping if needed. Image sets `PEER_REVIEW_SELF_HOST=1` and `HOST=0.0.0.0` so the container stays in name-only intranet mode and accepts LAN connections.
 
 ### Grok Build / Next hosting
 
