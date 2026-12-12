@@ -22,11 +22,22 @@ const PORT = Number(process.env.PORT) || 3847;
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const MAX_JSON_BODY_BYTES = 8 * 1024;
+const MAX_WS_CONNECTIONS = 100;
+const MAX_WS_MESSAGE_BYTES = 8 * 1024;
 const WRITE_RATE_WINDOW_MS = 60_000;
 const WRITE_RATE_MAX = 60;
+const EXPORT_RATE_WINDOW_MS = 60_000;
+const EXPORT_RATE_MAX = 12;
 
 /** @type {Map<string, { start: number, count: number }>} */
 const writeBuckets = new Map();
+/** @type {Map<string, { start: number, count: number }>} */
+const exportBuckets = new Map();
+
+/** @type {{ key: string, buffer: Buffer } | null} */
+let downloadCache = null;
+/** @type {{ key: string, buffer: Buffer } | null} */
+let exportXlsxCache = null;
 
 function clientKey(req, identity) {
   if (identity && identity.sub) return `sub:${identity.sub}`;
@@ -38,19 +49,71 @@ function clientKey(req, identity) {
   return `ip:${ip}`;
 }
 
-function assertWriteRate(key) {
+function assertRate(buckets, key, windowMs, max, message) {
   const now = Date.now();
-  let bucket = writeBuckets.get(key);
-  if (!bucket || now - bucket.start > WRITE_RATE_WINDOW_MS) {
+  let bucket = buckets.get(key);
+  if (!bucket || now - bucket.start > windowMs) {
     bucket = { start: now, count: 0 };
-    writeBuckets.set(key, bucket);
+    buckets.set(key, bucket);
   }
   bucket.count += 1;
-  if (bucket.count > WRITE_RATE_MAX) {
-    const err = new Error('Too many writes; try again shortly');
+  if (bucket.count > max) {
+    const err = new Error(message);
     err.status = 429;
     throw err;
   }
+}
+
+function assertWriteRate(key) {
+  assertRate(
+    writeBuckets,
+    key,
+    WRITE_RATE_WINDOW_MS,
+    WRITE_RATE_MAX,
+    'Too many writes; try again shortly'
+  );
+}
+
+function assertExportRate(key) {
+  assertRate(
+    exportBuckets,
+    key,
+    EXPORT_RATE_WINDOW_MS,
+    EXPORT_RATE_MAX,
+    'Too many downloads; try again shortly'
+  );
+}
+
+function invalidateExportCaches() {
+  downloadCache = null;
+  exportXlsxCache = null;
+}
+
+/** Strip server-only identity fields before sending review items to clients. */
+function stripAuthorSub(item) {
+  if (!item || typeof item !== 'object') return item;
+  const { authorSub: _authorSub, ...rest } = item;
+  return rest;
+}
+
+function publicDocument(doc) {
+  if (!doc) return doc;
+  return {
+    ...doc,
+    comments: (doc.comments || []).map(stripAuthorSub),
+    suggestions: (doc.suggestions || []).map(stripAuthorSub),
+  };
+}
+
+function reviewCacheKey(meta) {
+  return [
+    meta.uploadedAt || '',
+    meta.filename || '',
+    (meta.comments || []).map((c) => c.id).join(','),
+    (meta.suggestions || [])
+      .map((s) => `${s.id}:${s.updatedAt || s.createdAt || ''}:${s.text}`)
+      .join(','),
+  ].join('|');
 }
 
 const MIME = {
@@ -377,59 +440,146 @@ async function handleApi(req, res, pathname) {
   }
 
   if (req.method === 'GET' && pathname === '/api/document') {
-    sendJson(res, 200, await loadDocument());
+    sendJson(res, 200, publicDocument(await loadDocument()));
     return;
   }
 
   if (req.method === 'GET' && pathname === '/api/download') {
-    if (!store.hasWorkbook()) {
-      sendJson(res, 404, { error: 'No document uploaded' });
-      return;
+    try {
+      assertExportRate(clientKey(req, null));
+      if (!store.hasWorkbook()) {
+        sendJson(res, 404, { error: 'No document uploaded' });
+        return;
+      }
+      const meta = store.loadMeta();
+      const key = `dl:${reviewCacheKey(meta)}`;
+      let buffer;
+      if (downloadCache && downloadCache.key === key) {
+        buffer = downloadCache.buffer;
+      } else {
+        const doc = await loadDocument();
+        buffer = await sheetsToBuffer(doc.sheets);
+        downloadCache = { key, buffer };
+      }
+      const name = (meta.filename || 'workbook.xlsx').replace(/[^\w.\-]+/g, '_');
+      res.writeHead(200, {
+        'Content-Type': MIME['.xlsx'],
+        'Content-Disposition': `attachment; filename="${name}"`,
+        'Content-Length': buffer.length,
+        'Cache-Control': 'private, no-store',
+      });
+      res.end(buffer);
+    } catch (err) {
+      sendJson(res, err.status || 500, {
+        error: err.message || 'Download failed',
+      });
     }
-    const doc = await loadDocument();
-    const buffer = await sheetsToBuffer(doc.sheets);
-    const name = (doc.filename || 'workbook.xlsx').replace(/[^\w.\-]+/g, '_');
-    res.writeHead(200, {
-      'Content-Type': MIME['.xlsx'],
-      'Content-Disposition': `attachment; filename="${name}"`,
-      'Content-Length': buffer.length,
-      'Cache-Control': 'private, no-store',
-    });
-    res.end(buffer);
     return;
   }
 
   if (req.method === 'GET' && pathname === '/api/export') {
-    const meta = store.loadMeta();
-    const exportDoc = buildExportDocument(meta);
-    const format = String(
-      new URL(req.url || '/', 'http://localhost').searchParams.get('format') ||
-        'json'
-    ).toLowerCase();
-
-    if (format === 'xlsx' || format === 'excel') {
-      const buffer = await buildExportXlsx(exportDoc);
-      const base = (meta.filename || 'peer-review')
-        .replace(/\.xlsx$/i, '')
-        .replace(/[^\w.\-]+/g, '_');
-      res.writeHead(200, {
-        'Content-Type': MIME['.xlsx'],
-        'Content-Disposition': `attachment; filename="${base}-comments.xlsx"`,
-        'Content-Length': buffer.length,
-        'Cache-Control': 'no-store',
+    try {
+      assertExportRate(clientKey(req, null));
+      const meta = store.loadMeta();
+      const exportDoc = buildExportDocument(meta);
+      // Never leak authorSub in export payloads either.
+      exportDoc.comments = (exportDoc.comments || []).map((entry) => {
+        const cleaned = stripAuthorSub(entry);
+        if (Array.isArray(cleaned.suggestions)) {
+          cleaned.suggestions = cleaned.suggestions.map(stripAuthorSub);
+        }
+        return cleaned;
       });
-      res.end(buffer);
+      const format = String(
+        new URL(req.url || '/', 'http://127.0.0.1').searchParams.get(
+          'format'
+        ) || 'json'
+      ).toLowerCase();
+
+      if (format === 'xlsx' || format === 'excel') {
+        const key = `ex:${reviewCacheKey(meta)}`;
+        let buffer;
+        if (exportXlsxCache && exportXlsxCache.key === key) {
+          buffer = exportXlsxCache.buffer;
+        } else {
+          buffer = await buildExportXlsx(exportDoc);
+          exportXlsxCache = { key, buffer };
+        }
+        const base = (meta.filename || 'peer-review')
+          .replace(/\.xlsx$/i, '')
+          .replace(/[^\w.\-]+/g, '_');
+        res.writeHead(200, {
+          'Content-Type': MIME['.xlsx'],
+          'Content-Disposition': `attachment; filename="${base}-comments.xlsx"`,
+          'Content-Length': buffer.length,
+          'Cache-Control': 'private, no-store',
+        });
+        res.end(buffer);
+        return;
+      }
+
+      if (format === 'json' || format === '') {
+        sendJson(res, 200, exportDoc);
+        return;
+      }
+
+      sendJson(res, 400, {
+        error: 'Unsupported format. Use format=json or format=xlsx',
+      });
+    } catch (err) {
+      sendJson(res, err.status || 500, {
+        error: err.message || 'Export failed',
+      });
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/release-upload') {
+    const gate = await hostedGate(req, res);
+    if (gate === null) return;
+    if (!gate.hosted) {
+      // Corporate self-host: no ownership lock to release.
+      sendJson(res, 200, {
+        released: false,
+        authRequired: false,
+        uploaderSub: null,
+      });
       return;
     }
+    // Any signed-in person can release ownership so an absent first uploader
+    // (including after sample seed) cannot permanently lock out the team.
+    store.releaseUploadOwner();
+    sendJson(res, 200, { released: true, uploaderSub: null });
+    return;
+  }
 
-    if (format === 'json' || format === '') {
-      sendJson(res, 200, exportDoc);
-      return;
+  if (req.method === 'POST' && pathname === '/api/clear-review') {
+    const gate = await hostedGate(req, res);
+    if (gate === null) return;
+    try {
+      assertWriteRate(clientKey(req, gate.identity));
+      if (gate.hosted) {
+        const meta = store.loadMeta();
+        // Unowned (sample / after release): any signed-in person may clear.
+        // Owned: only the uploader (or release ownership first).
+        if (meta.uploaderSub && meta.uploaderSub !== gate.identity.sub) {
+          sendJson(res, 403, {
+            error:
+              'Only the workbook owner can clear review data (or POST /api/release-upload first)',
+          });
+          return;
+        }
+      }
+      store.clearReviewData();
+      invalidateExportCaches();
+      const doc = publicDocument(await loadDocument(true));
+      broadcast({ type: 'document', document: doc });
+      sendJson(res, 200, doc);
+    } catch (err) {
+      sendJson(res, err.status || 400, {
+        error: err.message || 'Could not clear review data',
+      });
     }
-
-    sendJson(res, 400, {
-      error: 'Unsupported format. Use format=json or format=xlsx',
-    });
     return;
   }
 
@@ -439,6 +589,8 @@ async function handleApi(req, res, pathname) {
     try {
       if (gate.hosted) {
         const meta = store.loadMeta();
+        // Unowned workbook (sample seed or after release): any signed-in
+        // person may replace. Owned: only the current uploader.
         if (
           store.hasWorkbook() &&
           meta.uploaderSub &&
@@ -446,7 +598,7 @@ async function handleApi(req, res, pathname) {
         ) {
           sendJson(res, 403, {
             error:
-              'Only the person who uploaded the current workbook can replace it',
+              'Only the person who uploaded the current workbook can replace it. Another teammate can POST /api/release-upload first.',
           });
           return;
         }
@@ -462,13 +614,15 @@ async function handleApi(req, res, pathname) {
         return;
       }
       const parsed = await parseWorkbook(buffer);
+      // Replace clears comments/suggestions in store.saveWorkbookBuffer.
       store.saveWorkbookBuffer(
         buffer,
         filename,
         parsed.sheets.map((s) => ({ name: s.name })),
         gate.hosted ? gate.identity.sub : null
       );
-      const doc = await loadDocument(true);
+      invalidateExportCaches();
+      const doc = publicDocument(await loadDocument(true));
       broadcast({ type: 'document', document: doc });
       sendJson(res, 200, doc);
     } catch (err) {
@@ -543,9 +697,11 @@ async function handleApi(req, res, pathname) {
         createdAt: new Date().toISOString(),
       };
       store.addComment(comment);
+      invalidateExportCaches();
       if (cachedDoc) cachedDoc.comments = store.loadMeta().comments;
-      broadcast({ type: 'comment', comment });
-      sendJson(res, 201, comment);
+      const publicComment = stripAuthorSub(comment);
+      broadcast({ type: 'comment', comment: publicComment });
+      sendJson(res, 201, publicComment);
     } catch (err) {
       sendJson(res, err.status || 400, {
         error: err.message || 'Invalid comment',
@@ -598,6 +754,7 @@ async function handleApi(req, res, pathname) {
         createdAt: new Date().toISOString(),
       };
       store.addSuggestion(suggestion);
+      invalidateExportCaches();
       const meta = store.loadMeta();
       let doc;
       if (cachedDoc && cachedDoc.hasDocument) {
@@ -611,8 +768,17 @@ async function handleApi(req, res, pathname) {
       } else {
         doc = await loadDocument(true);
       }
-      broadcast({ type: 'suggestion', suggestion, document: doc });
-      sendJson(res, 201, { suggestion, document: doc });
+      const publicSuggestion = stripAuthorSub(suggestion);
+      const publicDoc = publicDocument(doc);
+      broadcast({
+        type: 'suggestion',
+        suggestion: publicSuggestion,
+        document: publicDoc,
+      });
+      sendJson(res, 201, {
+        suggestion: publicSuggestion,
+        document: publicDoc,
+      });
     } catch (err) {
       sendJson(res, err.status || 400, {
         error: err.message || 'Invalid suggestion',
@@ -640,23 +806,79 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({
+  server,
+  path: '/ws',
+  // Reject oversized frames before they are assembled / handed to handlers.
+  maxPayload: MAX_WS_MESSAGE_BYTES,
+  verifyClient(info, done) {
+    if (wss.clients.size >= MAX_WS_CONNECTIONS) {
+      done(false, 503, 'Too many connections');
+      return;
+    }
+    if (!isCursorHosted()) {
+      done(true);
+      return;
+    }
+    // Grok / Cursor hosted: require a verified signed-in person (same as writes).
+    identityApi()
+      .then(({ getIdentity }) => getIdentity(info.req))
+      .then((identity) => {
+        if (
+          !identity.verified ||
+          identity.simulated ||
+          identity.kind === 'key'
+        ) {
+          done(false, 401, 'Sign-in required');
+          return;
+        }
+        info.req.peerIdentity = identity;
+        done(true);
+      })
+      .catch(() => {
+        done(false, 500, 'Auth error');
+      });
+  },
+});
 
-wss.on('connection', (ws) => {
-  clients.set(ws, {});
+wss.on('connection', (ws, req) => {
+  const identity = req && req.peerIdentity;
+  clients.set(ws, {
+    name: undefined,
+    sub: identity && identity.sub ? identity.sub : undefined,
+  });
   loadDocument()
     .then((document) => {
       if (ws.readyState === 1) {
-        ws.send(JSON.stringify({ type: 'document', document }));
+        ws.send(
+          JSON.stringify({
+            type: 'document',
+            document: publicDocument(document),
+          })
+        );
       }
     })
     .catch((err) => console.error(err));
 
   ws.on('message', (data) => {
+    // Defense in depth: size-check before parse (maxPayload already enforces).
+    const size = Buffer.isBuffer(data)
+      ? data.length
+      : Array.isArray(data)
+        ? data.reduce((n, part) => n + part.length, 0)
+        : Buffer.byteLength(String(data));
+    if (size > MAX_WS_MESSAGE_BYTES) {
+      ws.close(1009, 'Message too large');
+      return;
+    }
     try {
-      const msg = JSON.parse(String(data));
+      const msg = JSON.parse(Buffer.isBuffer(data) ? data.toString('utf8') : String(data));
       if (msg.type === 'hello' && typeof msg.name === 'string') {
-        clients.set(ws, { name: String(msg.name).trim().slice(0, 80) });
+        const prev = clients.get(ws) || {};
+        clients.set(ws, {
+          ...prev,
+          name: String(msg.name).trim().slice(0, 80),
+        });
         broadcast({
           type: 'presence',
           reviewers: [...clients.values()]
@@ -687,13 +909,15 @@ async function maybeSeedSample() {
   const buffer = await buildFromData(data);
   const parsed = await parseWorkbook(buffer);
   const filename = data.filename || 'sample-review.xlsx';
+  // Seed as unowned (uploaderSub null) so the first hosted uploader can replace
+  // without being blocked — and any teammate can release ownership later.
   store.saveWorkbookBuffer(
     buffer,
     filename,
     parsed.sheets.map((s) => ({ name: s.name })),
     null
   );
-  console.log('Seeded sample workbook from sample/sample-data.json');
+  console.log('Seeded sample workbook from sample/sample-data.json (unowned)');
 }
 
 async function main() {
