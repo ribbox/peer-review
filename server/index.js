@@ -27,6 +27,11 @@ const {
 } = require('./web-handlers');
 
 const PORT = Number(process.env.PORT) || 3847;
+/** Bind address for LAN/Docker access. Override with HOST or LISTEN_HOST. */
+const HOST =
+  process.env.HOST ||
+  process.env.LISTEN_HOST ||
+  '0.0.0.0';
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const MAX_WS_CONNECTIONS = 100;
 const MAX_WS_MESSAGE_BYTES = 8 * 1024;
@@ -313,8 +318,13 @@ wss.on('connection', (ws, req) => {
 async function main() {
   await ensureSeeded();
   await loadDocument(true);
-  server.listen(PORT, () => {
-    console.log(`Peer review server listening on http://localhost:${PORT}`);
+  server.listen(PORT, HOST, () => {
+    console.log(
+      `Peer review server listening on http://${HOST}:${PORT}` +
+        (HOST === '0.0.0.0' || HOST === '::'
+          ? ` (reachable via this host's LAN IP, e.g. http://192.168.x.x:${PORT})`
+          : '')
+    );
   });
 }
 

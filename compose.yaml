@@ -2,8 +2,9 @@
 # Grok Build hosting is unchanged — use this for intranet / offline deploys.
 #
 #   docker compose up --build -d
-#   open http://127.0.0.1:3847
+#   open http://localhost:3847  (or http://<host-lan-ip>:3847 from another machine)
 #
+# Ports publish on all host interfaces (0.0.0.0) so LAN IPs like 192.168.4.x work.
 # Workbook and reviews persist in the peer-review-data volume.
 
 services:
@@ -13,10 +14,11 @@ services:
       dockerfile: Dockerfile
       target: production
     ports:
-      - "127.0.0.1:3847:3847"
+      - "3847:3847"
     environment:
       PEER_REVIEW_SELF_HOST: "1"
       PORT: "3847"
+      HOST: "0.0.0.0"
       NODE_ENV: production
     volumes:
       - peer-review-data:/app/data
