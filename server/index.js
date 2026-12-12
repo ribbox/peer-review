@@ -860,6 +860,11 @@ wss.on('connection', (ws, req) => {
     })
     .catch((err) => console.error(err));
 
+  // maxPayload / protocol errors emit 'error'; without a listener Node crashes.
+  ws.on('error', (err) => {
+    console.warn('WebSocket error:', err && err.message ? err.message : err);
+  });
+
   ws.on('message', (data) => {
     // Defense in depth: size-check before parse (maxPayload already enforces).
     const size = Buffer.isBuffer(data)
