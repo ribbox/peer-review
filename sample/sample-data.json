@@ -1,0 +1,33 @@
+{
+  "filename": "sample-review.xlsx",
+  "sheets": [
+    {
+      "name": "Budget",
+      "rows": [
+        ["Item", "Owner", "Amount", "Status"],
+        ["Cloud hosting", "Ops", "42000", "Draft"],
+        ["Training budget", "HR", "15000", "Draft"],
+        ["Laptop refresh", "IT", "68000", "Needs review"],
+        ["Conference travel", "Marketing", "22000", "Draft"]
+      ]
+    },
+    {
+      "name": "Risks",
+      "rows": [
+        ["Risk", "Likelihood", "Impact", "Mitigation"],
+        ["Vendor lock-in", "Medium", "High", "Multi-cloud spike"],
+        ["Key-person dependency", "High", "Medium", "Pair coverage"],
+        ["Data retention gaps", "Low", "High", "Policy update Q2"]
+      ]
+    },
+    {
+      "name": "People",
+      "rows": [
+        ["Name", "Role", "Team", "Location"],
+        ["Sam Rivera", "Review lead", "Finance", "Melbourne"],
+        ["Jordan Lee", "Contributor", "Ops", "Sydney"],
+        ["Priya Nair", "Contributor", "IT", "Brisbane"]
+      ]
+    }
+  ]
+}

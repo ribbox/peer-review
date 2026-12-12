@@ -1,43 +1,103 @@
 'use strict';
 
 const ExcelJS = require('exceljs');
+const { assertSafeZipBuffer } = require('./zip-guard');
 
 const SUGGESTIONS_HEADER = 'Suggestions';
+
+/** Hard caps so a crafted .xlsx cannot exhaust memory while parsing. */
+const MAX_UNCOMPRESSED_BYTES = 40 * 1024 * 1024;
+const MAX_SHEETS = 40;
+const MAX_ROWS_PER_SHEET = 5_000;
+const MAX_COLS_PER_SHEET = 128;
+const MAX_TOTAL_CELLS = 250_000;
+
+/**
+ * Reject zip bombs / oversized workbook packages before ExcelJS expands them.
+ * Inflates every member with a hard output cap; never trusts declared sizes.
+ */
+function assertSafeXlsxBuffer(buffer) {
+  assertSafeZipBuffer(buffer, MAX_UNCOMPRESSED_BYTES);
+}
 
 /**
  * Parse an .xlsx buffer into a UI-friendly document model.
  * Ensures each sheet has a trailing "Suggestions" column.
  */
 async function parseWorkbook(buffer) {
+  assertSafeXlsxBuffer(buffer);
+
   const wb = new ExcelJS.Workbook();
-  // exceljs accepts Buffer / Uint8Array
   await wb.xlsx.load(buffer);
 
+  const sheetCount = wb.worksheets.length;
+  if (sheetCount > MAX_SHEETS) {
+    const err = new Error(`Too many sheets (max ${MAX_SHEETS})`);
+    err.status = 413;
+    throw err;
+  }
+
   const sheets = [];
-  wb.eachSheet((worksheet) => {
+  let totalCells = 0;
+
+  for (const worksheet of wb.worksheets) {
     const name = worksheet.name;
     const grid = [];
+    const rowCount = worksheet.rowCount || 0;
+    if (rowCount > MAX_ROWS_PER_SHEET) {
+      const err = new Error(
+        `Sheet “${name}” has too many rows (max ${MAX_ROWS_PER_SHEET})`
+      );
+      err.status = 413;
+      throw err;
+    }
 
+    let rowLimitError = null;
     worksheet.eachRow({ includeEmpty: true }, (row, rowNumber) => {
+      if (rowLimitError) return;
+      if (rowNumber > MAX_ROWS_PER_SHEET) {
+        rowLimitError = Object.assign(
+          new Error(
+            `Sheet “${name}” has too many rows (max ${MAX_ROWS_PER_SHEET})`
+          ),
+          { status: 413 }
+        );
+        return;
+      }
       const values = row.values; // 1-indexed array
       const cells = [];
       const last = Math.max(row.cellCount, (values && values.length - 1) || 0);
+      if (last > MAX_COLS_PER_SHEET) {
+        rowLimitError = Object.assign(
+          new Error(
+            `Sheet “${name}” has too many columns (max ${MAX_COLS_PER_SHEET})`
+          ),
+          { status: 413 }
+        );
+        return;
+      }
       for (let c = 1; c <= last; c++) {
         cells.push(cellToString(row.getCell(c).value));
       }
-      // Ensure contiguous rows (ExcelJS skips fully empty rows in eachRow by default
-      // unless includeEmpty — still pad gaps).
       while (grid.length < rowNumber - 1) {
         grid.push([]);
       }
       grid[rowNumber - 1] = cells;
     });
+    if (rowLimitError) throw rowLimitError;
 
     let maxCols = 0;
     for (const row of grid) {
       if (row.length > maxCols) maxCols = row.length;
     }
     if (maxCols === 0) maxCols = 1;
+    if (maxCols > MAX_COLS_PER_SHEET) {
+      const err = new Error(
+        `Sheet “${name}” has too many columns (max ${MAX_COLS_PER_SHEET})`
+      );
+      err.status = 413;
+      throw err;
+    }
 
     for (const row of grid) {
       while (row.length < maxCols) row.push('');
@@ -45,6 +105,13 @@ async function parseWorkbook(buffer) {
 
     if (grid.length === 0) {
       grid.push(Array(maxCols).fill(''));
+    }
+
+    totalCells += grid.length * maxCols;
+    if (totalCells > MAX_TOTAL_CELLS) {
+      const err = new Error('Workbook has too many cells to process');
+      err.status = 413;
+      throw err;
     }
 
     ensureSuggestionsColumn(grid);
@@ -59,7 +126,7 @@ async function parseWorkbook(buffer) {
       })),
       suggestionColIndex: grid[0].length - 1,
     });
-  });
+  }
 
   return { sheets };
 }
@@ -150,6 +217,11 @@ async function sheetsToBuffer(sheets) {
 
 module.exports = {
   SUGGESTIONS_HEADER,
+  MAX_UNCOMPRESSED_BYTES,
+  MAX_SHEETS,
+  MAX_ROWS_PER_SHEET,
+  MAX_COLS_PER_SHEET,
+  MAX_TOTAL_CELLS,
   parseWorkbook,
   applySuggestionsToSheets,
   sheetsToBuffer,

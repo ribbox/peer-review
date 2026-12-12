@@ -8,6 +8,9 @@ const DATA_DIR = path.join(__dirname, '..', 'data');
 const META_PATH = path.join(DATA_DIR, 'document.json');
 const WORKBOOK_PATH = path.join(DATA_DIR, 'workbook.xlsx');
 
+const MAX_COMMENTS = 2_000;
+const MAX_SUGGESTIONS = 2_000;
+
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -18,9 +21,12 @@ function defaultMeta() {
   return {
     filename: null,
     uploadedAt: null,
+    uploaderSub: null,
     sheets: [],
     comments: [],
     suggestions: [],
+    /** @type {Record<string, string>} viewer sub → claimed display name */
+    reviewers: {},
   };
 }
 
@@ -49,6 +55,12 @@ function loadMeta() {
         : [],
       suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : [],
       sheets: Array.isArray(parsed.sheets) ? parsed.sheets : [],
+      reviewers:
+        parsed.reviewers && typeof parsed.reviewers === 'object'
+          ? parsed.reviewers
+          : {},
+      uploaderSub:
+        typeof parsed.uploaderSub === 'string' ? parsed.uploaderSub : null,
     };
   } catch {
     return defaultMeta();
@@ -66,13 +78,16 @@ function hasWorkbook() {
   return fs.existsSync(WORKBOOK_PATH);
 }
 
-function saveWorkbookBuffer(buffer, filename, sheets) {
+function saveWorkbookBuffer(buffer, filename, sheets, uploaderSub) {
   ensureDataDir();
   fs.writeFileSync(WORKBOOK_PATH, buffer);
   const meta = loadMeta();
   meta.filename = filename;
   meta.uploadedAt = new Date().toISOString();
   meta.sheets = sheets;
+  if (uploaderSub) {
+    meta.uploaderSub = uploaderSub;
+  }
   // Keep existing comments/suggestions only if sheet names still match; otherwise reset.
   const sheetNames = new Set(sheets.map((s) => s.name));
   meta.comments = meta.comments.filter((c) => sheetNames.has(c.sheet));
@@ -88,6 +103,11 @@ function readWorkbookBuffer() {
 
 function addComment(comment) {
   const meta = loadMeta();
+  if (meta.comments.length >= MAX_COMMENTS) {
+    const err = new Error(`Comment limit reached (max ${MAX_COMMENTS})`);
+    err.status = 429;
+    throw err;
+  }
   meta.comments.push(comment);
   saveMeta(meta);
   return comment;
@@ -95,18 +115,58 @@ function addComment(comment) {
 
 function addSuggestion(suggestion) {
   const meta = loadMeta();
-  // One suggestion per sheet+row from a given author replaces prior.
-  meta.suggestions = meta.suggestions.filter(
+  // One suggestion per sheet+row from a given reviewer replaces prior.
+  const next = meta.suggestions.filter(
     (s) =>
       !(
         s.sheet === suggestion.sheet &&
         s.row === suggestion.row &&
-        s.author === suggestion.author
+        (suggestion.authorSub
+          ? s.authorSub === suggestion.authorSub
+          : s.author === suggestion.author)
       )
   );
-  meta.suggestions.push(suggestion);
+  if (next.length >= MAX_SUGGESTIONS) {
+    const err = new Error(`Suggestion limit reached (max ${MAX_SUGGESTIONS})`);
+    err.status = 429;
+    throw err;
+  }
+  next.push(suggestion);
+  meta.suggestions = next;
   saveMeta(meta);
   return suggestion;
+}
+
+/**
+ * Bind a display name to a verified viewer sub.
+ * Names are unique across reviewers (case-insensitive).
+ */
+function claimReviewerName(sub, name) {
+  const cleaned = String(name || '').trim().slice(0, 80);
+  if (!sub || !cleaned) {
+    const err = new Error('name is required');
+    err.status = 400;
+    throw err;
+  }
+  const meta = loadMeta();
+  const lower = cleaned.toLowerCase();
+  for (const [otherSub, otherName] of Object.entries(meta.reviewers)) {
+    if (otherSub === sub) continue;
+    if (String(otherName).toLowerCase() === lower) {
+      const err = new Error('That display name is already in use');
+      err.status = 409;
+      throw err;
+    }
+  }
+  meta.reviewers[sub] = cleaned;
+  saveMeta(meta);
+  return cleaned;
+}
+
+function getReviewerName(sub) {
+  if (!sub) return null;
+  const meta = loadMeta();
+  return meta.reviewers[sub] || null;
 }
 
 function workbookPath() {
@@ -115,6 +175,8 @@ function workbookPath() {
 
 module.exports = {
   DATA_DIR,
+  MAX_COMMENTS,
+  MAX_SUGGESTIONS,
   loadMeta,
   saveMeta,
   hasWorkbook,
@@ -122,5 +184,7 @@ module.exports = {
   readWorkbookBuffer,
   addComment,
   addSuggestion,
+  claimReviewerName,
+  getReviewerName,
   workbookPath,
 };

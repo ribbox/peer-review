@@ -4,6 +4,8 @@ const STORAGE_KEY = 'peer-review-display-name';
 
 const state = {
   name: localStorage.getItem(STORAGE_KEY) || '',
+  /** When true (Grok Build / Cursor hosting), display names are claimed server-side. */
+  authRequired: false,
   document: null,
   activeSheet: null,
   selection: null, // { row, col, scope: 'cell'|'row' }
@@ -395,13 +397,42 @@ function formatTime(iso) {
   }
 }
 
-el.nameForm.addEventListener('submit', (e) => {
+async function claimDisplayName(name) {
+  const res = await fetch('/api/reviewer', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || 'Could not claim display name');
+  }
+  return body.name || name;
+}
+
+async function enterWithName(name) {
+  if (state.authRequired) {
+    const claimed = await claimDisplayName(name);
+    state.name = claimed;
+  } else {
+    state.name = name;
+  }
+  localStorage.setItem(STORAGE_KEY, state.name);
+  showApp();
+}
+
+el.nameForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   const name = el.displayName.value.trim();
   if (!name) return;
-  state.name = name;
-  localStorage.setItem(STORAGE_KEY, name);
-  showApp();
+  el.nameForm.querySelector('button[type="submit"]')?.setAttribute('disabled', 'disabled');
+  try {
+    await enterWithName(name);
+  } catch (err) {
+    alert(err.message || 'Could not set display name');
+  } finally {
+    el.nameForm.querySelector('button[type="submit"]')?.removeAttribute('disabled');
+  }
 });
 
 el.changeName.addEventListener('click', () => {
@@ -550,9 +581,37 @@ el.fileInput.addEventListener('change', async () => {
   }
 });
 
-// Boot
-if (state.name) {
-  showApp();
-} else {
-  showGate();
-}
+// Boot: self-host uses typed name only; Cursor hosting re-claims against identity.
+(async function boot() {
+  let me = { authRequired: false };
+  try {
+    me = await fetch('/api/me', { cache: 'no-store' }).then((r) => r.json());
+    state.authRequired = Boolean(me.authRequired);
+  } catch (err) {
+    console.error(err);
+    state.authRequired = false;
+  }
+
+  if (!state.name) {
+    showGate();
+    return;
+  }
+
+  if (!state.authRequired) {
+    showApp();
+    return;
+  }
+
+  try {
+    if (me.claimedName) {
+      state.name = me.claimedName;
+      localStorage.setItem(STORAGE_KEY, me.claimedName);
+      showApp();
+      return;
+    }
+    await enterWithName(state.name);
+  } catch (err) {
+    console.error(err);
+    showGate();
+  }
+})();
