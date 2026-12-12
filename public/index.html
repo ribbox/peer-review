@@ -45,8 +45,12 @@
           <span id="presence" class="presence" title="Connected reviewers"></span>
           <span id="conn-status" class="conn" data-state="connecting">Connecting…</span>
           <label class="upload-btn">
-            Upload .xlsx
-            <input id="file-input" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
+            Upload
+            <input
+              id="file-input"
+              type="file"
+              accept=".xlsx,.docx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            />
           </label>
           <a id="download-link" class="ghost-btn" href="api/download" hidden>Download</a>
           <div id="export-menu" class="export-menu" hidden>
@@ -68,19 +72,24 @@
         <section class="grid-pane">
           <div id="grid-wrap" class="grid-wrap">
             <p id="empty-state" class="empty">
-              Upload a multi-sheet <code>.xlsx</code> to begin the review.
+              Upload a multi-sheet <code>.xlsx</code> or a Word <code>.docx</code>
+              to begin the review.
             </p>
             <table id="sheet-grid" class="sheet-grid" hidden>
               <thead></thead>
               <tbody></tbody>
             </table>
+            <div id="word-wrap" class="word-wrap" hidden>
+              <aside id="word-outline" class="word-outline" aria-label="Outline"></aside>
+              <article id="word-doc" class="word-doc" aria-label="Document"></article>
+            </div>
           </div>
         </section>
 
         <aside class="side-pane" aria-label="Review panel">
           <div class="side-head">
             <h2>Review</h2>
-            <p id="selection-label" class="muted">Select a cell or row</p>
+            <p id="selection-label" class="muted">Select a cell, row, or paragraph</p>
           </div>
 
           <div class="side-block">
@@ -121,20 +130,20 @@
 
           <div class="side-block">
             <h3>Line OK</h3>
-            <p class="hint">
+            <p id="row-ok-hint" class="hint">
               Mark this row as OK for your review. Multiple reviewers can each
               tick their own box.
             </p>
             <label class="check ok-check">
               <input type="checkbox" id="row-ok-check" disabled />
-              This line is OK
+              <span id="row-ok-label">This line is OK</span>
             </label>
             <p id="row-ok-list" class="ok-list muted" aria-live="polite"></p>
           </div>
 
           <div class="side-block">
             <h3>Suggestion</h3>
-            <p class="hint">
+            <p id="suggestion-hint" class="hint">
               Writes into the <strong>Suggestions</strong> column for the selected
               row, attributed to you.
             </p>

@@ -1,6 +1,6 @@
 # Peer Review
 
-Self-contained spreadsheet peer-review app for a corporate intranet. Upload a multi-sheet `.xlsx`, browse sheets, leave live comments, and propose changes in a dedicated **Suggestions** column. Reviewers identify themselves by display name only — no authentication.
+Self-contained peer-review app for a corporate intranet. Upload a multi-sheet `.xlsx` **or** a Word `.docx`, leave live comments, propose changes (suggestions column or paragraph rewrites), and tick per-reviewer OK marks. Reviewers identify themselves by display name only — no authentication.
 
 ## Requirements
 
@@ -78,10 +78,10 @@ Corporate self-host keeps `npm start` (Node HTTP + WebSocket, file-backed `data/
 ## How it works
 
 1. Enter a **display name** (stored in the browser for convenience).
-2. **Upload** a `.xlsx` (or use the seeded sample). Sheets appear as tabs; the grid is read-only.
-3. Click a **cell** or row number to select. Post a **comment** (cell or entire row) and pick a category: **`@min`** (minor), **`@maj`** (major), or **`@cmt`** (comment). Everyone connected sees category + text over WebSockets.
-4. Tick **This line is OK** for the selected row — each reviewer has their own tick; several people can OK the same line. Coloured ✓ marks show on the row number.
-5. Add a **suggestion** for the selected row — it lands in the trailing **Suggestions** column with your name, and updates live for all clients.
+2. **Upload** a `.xlsx` or `.docx` (spreadsheet sample is seeded on first start). Sheets appear as tabs for workbooks; Word opens a read-only reading view with an outline.
+3. Click a **cell**, **row**, or **paragraph** to select. Post a **comment** and pick a category: **`@min`** (minor), **`@maj`** (major), or **`@cmt`** (comment). Everyone connected sees category + text over WebSockets.
+4. Tick **This line/paragraph is OK** — each reviewer has their own tick; several people can OK the same place. Coloured ✓ marks show on the row number or paragraph gutter.
+5. Add a **suggestion** — for spreadsheets it lands in the **Suggestions** column; for Word it appears under the paragraph as a proposed rewrite.
 6. Workbook bytes, comments, suggestions, and row OK marks persist under `data/` on the server so all reviewers share one document.
 7. **Download** exports the current grid (including the suggestions column).
 8. **Export review** downloads comments with suggestions nested under each comment (same sheet + row), plus a **Row OK** list (JSON field / Excel sheet), as JSON or Excel.
@@ -118,7 +118,7 @@ Excel: one row per comment; if several suggestions share the row, extra rows rep
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/document` | Current workbook model + comments + suggestions |
-| POST | `/api/upload` | Multipart `.xlsx` upload (`file` field); clears review data |
+| POST | `/api/upload` | Multipart `.xlsx` or `.docx` upload (`file` field); clears review data |
 | POST | `/api/release-upload` | Disabled on hosted (ownership is not transferable) |
 | POST | `/api/clear-review` | Clear comments/suggestions (hosted: owner-only) |
 | POST | `/api/comments` | Add a cell/row comment (`category`: `min` / `maj` / `cmt`) |

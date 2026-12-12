@@ -340,6 +340,161 @@ textarea:disabled {
   padding: 14px;
 }
 
+.word-wrap {
+  display: grid;
+  grid-template-columns: minmax(140px, 200px) 1fr;
+  gap: 0;
+  min-height: 100%;
+}
+
+@media (max-width: 700px) {
+  .word-wrap {
+    grid-template-columns: 1fr;
+  }
+
+  .word-outline {
+    display: none;
+  }
+}
+
+.word-outline {
+  border-right: 1px solid var(--line);
+  padding: 12px 10px;
+  background: #f7fafb;
+  overflow: auto;
+}
+
+.word-outline h3 {
+  margin: 0 0 8px;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-soft);
+}
+
+.outline-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 0.8rem;
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.outline-item:hover {
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
+.outline-item.level-0,
+.outline-item.level-1 {
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.outline-item.level-2 {
+  padding-left: 14px;
+}
+
+.outline-item.level-3,
+.outline-item.level-4,
+.outline-item.level-5,
+.outline-item.level-6 {
+  padding-left: 22px;
+  font-size: 0.75rem;
+}
+
+.word-doc {
+  padding: 18px 22px 40px;
+  max-width: 52rem;
+}
+
+.word-para {
+  display: grid;
+  grid-template-columns: 40px 1fr;
+  gap: 10px;
+  padding: 8px 6px;
+  border-radius: 8px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.word-para:hover {
+  background: #f5faf8;
+}
+
+.word-para.selected {
+  background: var(--accent-soft);
+  border-color: #b7d8cf;
+}
+
+.word-para.has-row-ok .word-gutter {
+  box-shadow: inset 3px 0 0 var(--live);
+}
+
+.word-gutter {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding-top: 4px;
+}
+
+.word-para-num {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.75rem;
+  color: var(--ink-soft);
+}
+
+.word-para-body {
+  position: relative;
+  min-width: 0;
+}
+
+.word-para-body > h1,
+.word-para-body > h2,
+.word-para-body > h3,
+.word-para-body > h4,
+.word-para-body > h5,
+.word-para-body > h6,
+.word-para-body > p {
+  margin: 0 0 0.35em;
+  line-height: 1.45;
+}
+
+.word-para-body > h1 {
+  font-size: 1.45rem;
+}
+
+.word-para-body > h2 {
+  font-size: 1.25rem;
+}
+
+.word-para-body.has-comment .comment-marks {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+}
+
+.word-suggestions {
+  margin-top: 8px;
+  padding: 8px 10px;
+  background: var(--suggest);
+  border: 1px solid var(--suggest-border);
+  border-radius: 6px;
+  font-size: 0.85rem;
+}
+
+.word-suggestion-item {
+  margin-top: 4px;
+  color: var(--ink-soft);
+}
+
 .grid-wrap {
   height: calc(100vh - 140px);
   min-height: 280px;

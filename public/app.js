@@ -1,6 +1,8 @@
 'use strict';
 
 const STORAGE_KEY = 'peer-review-display-name';
+/** Matches server/word.js — paragraph anchors reuse sheet+row comment storage. */
+const WORD_SHEET = 'Document';
 
 /**
  * Resolve app-relative paths against document.baseURI (honours <base href>,
@@ -22,12 +24,16 @@ const state = {
   authRequired: false,
   document: null,
   activeSheet: null,
-  selection: null, // { row, col, scope: 'cell'|'row' }
+  selection: null, // { row, col, scope: 'cell'|'row'|'paragraph', paragraphId? }
   ws: null,
   reconnectTimer: null,
   pollTimer: null,
   liveMode: 'connecting', // connecting | ws | polling | offline
 };
+
+function isWordDoc() {
+  return state.document?.kind === 'word';
+}
 
 /** Parse JSON only when the response is JSON; otherwise surface a clear error. */
 async function readJsonResponse(res) {
@@ -73,14 +79,20 @@ const el = {
   sheetTabs: document.getElementById('sheet-tabs'),
   emptyState: document.getElementById('empty-state'),
   sheetGrid: document.getElementById('sheet-grid'),
+  wordWrap: document.getElementById('word-wrap'),
+  wordOutline: document.getElementById('word-outline'),
+  wordDoc: document.getElementById('word-doc'),
   selectionLabel: document.getElementById('selection-label'),
   commentCategory: document.getElementById('comment-category'),
   commentText: document.getElementById('comment-text'),
   commentRowScope: document.getElementById('comment-row-scope'),
   commentSubmit: document.getElementById('comment-submit'),
+  suggestionHint: document.getElementById('suggestion-hint'),
   suggestionText: document.getElementById('suggestion-text'),
   suggestionSubmit: document.getElementById('suggestion-submit'),
+  rowOkHint: document.getElementById('row-ok-hint'),
   rowOkCheck: document.getElementById('row-ok-check'),
+  rowOkLabel: document.getElementById('row-ok-label'),
   rowOkList: document.getElementById('row-ok-list'),
   commentList: document.getElementById('comment-list'),
 };
@@ -184,7 +196,7 @@ function connectWs() {
       if (!state.document) return;
       state.document.comments = [...(state.document.comments || []), msg.comment];
       el.exportMenu.hidden = false;
-      renderGrid();
+      renderMain();
       renderComments();
     } else if (msg.type === 'suggestion' && msg.document) {
       applyDocument(msg.document);
@@ -232,7 +244,16 @@ async function refreshDocument() {
 function applyDocument(doc) {
   state.document = doc;
   seedReviewerColorsFromDocument();
-  if (doc.hasDocument && doc.sheets?.length) {
+  if (doc.hasDocument && doc.kind === 'word') {
+    state.activeSheet = WORD_SHEET;
+    if (
+      state.selection &&
+      state.selection.scope === 'paragraph' &&
+      !(doc.paragraphs || []).some((p) => p.index === state.selection.row)
+    ) {
+      state.selection = null;
+    }
+  } else if (doc.hasDocument && doc.sheets?.length) {
     if (!state.activeSheet || !doc.sheets.some((s) => s.name === state.activeSheet)) {
       state.activeSheet = doc.sheets[0].name;
     }
@@ -241,7 +262,7 @@ function applyDocument(doc) {
     state.selection = null;
   }
   el.docTitle.textContent = doc.hasDocument
-    ? doc.filename || 'Workbook'
+    ? doc.filename || (doc.kind === 'word' ? 'Document' : 'Workbook')
     : 'No document';
   el.downloadLink.hidden = !doc.hasDocument;
   el.exportMenu.hidden = !(
@@ -250,8 +271,27 @@ function applyDocument(doc) {
     doc.rowOks?.length
   );
   renderTabs();
-  renderGrid();
+  renderMain();
   updateSidePanel();
+}
+
+function renderMain() {
+  const doc = state.document;
+  if (!doc?.hasDocument) {
+    el.sheetGrid.hidden = true;
+    if (el.wordWrap) el.wordWrap.hidden = true;
+    el.emptyState.hidden = false;
+    return;
+  }
+  el.emptyState.hidden = true;
+  if (doc.kind === 'word') {
+    el.sheetGrid.hidden = true;
+    if (el.wordWrap) el.wordWrap.hidden = false;
+    renderWordView();
+    return;
+  }
+  if (el.wordWrap) el.wordWrap.hidden = true;
+  renderGrid();
 }
 
 function currentSheet() {
@@ -261,6 +301,11 @@ function currentSheet() {
 
 function renderTabs() {
   el.sheetTabs.innerHTML = '';
+  if (isWordDoc()) {
+    el.sheetTabs.hidden = true;
+    return;
+  }
+  el.sheetTabs.hidden = false;
   const sheets = state.document?.sheets || [];
   for (const sheet of sheets) {
     const btn = document.createElement('button');
@@ -272,11 +317,131 @@ function renderTabs() {
       state.activeSheet = sheet.name;
       state.selection = null;
       renderTabs();
-      renderGrid();
+      renderMain();
       updateSidePanel();
     });
     el.sheetTabs.appendChild(btn);
   }
+}
+
+function suggestionsForParagraph(index) {
+  return (state.document?.suggestions || []).filter(
+    (s) => s.sheet === WORD_SHEET && s.row === index
+  );
+}
+
+function commentsForParagraph(index) {
+  return (state.document?.comments || []).filter(
+    (c) => c.sheet === WORD_SHEET && c.row === index
+  );
+}
+
+function renderWordView() {
+  if (!el.wordDoc || !el.wordOutline) return;
+  el.wordDoc.innerHTML = '';
+  el.wordOutline.innerHTML = '';
+  const paragraphs = state.document?.paragraphs || [];
+  const outlineTitle = document.createElement('h3');
+  outlineTitle.textContent = 'Outline';
+  el.wordOutline.appendChild(outlineTitle);
+
+  for (const para of paragraphs) {
+    const block = document.createElement('div');
+    block.className = 'word-para';
+    block.dataset.index = String(para.index);
+    block.dataset.id = para.id;
+    if (
+      state.selection &&
+      state.selection.scope === 'paragraph' &&
+      state.selection.row === para.index
+    ) {
+      block.classList.add('selected');
+    }
+    const okNames = reviewersWhoOked(WORD_SHEET, para.index);
+    if (okNames.length) block.classList.add('has-row-ok');
+
+    const gutter = document.createElement('div');
+    gutter.className = 'word-gutter';
+    const num = document.createElement('span');
+    num.className = 'word-para-num';
+    num.textContent = String(para.index);
+    gutter.appendChild(num);
+    if (okNames.length) {
+      const marks = document.createElement('span');
+      marks.className = 'row-ok-marks';
+      marks.title = `OK: ${okNames.join(', ')}`;
+      for (const name of okNames) {
+        const tick = document.createElement('span');
+        tick.className = 'row-ok-tick';
+        tick.style.backgroundColor = colorForReviewer(name);
+        tick.title = name;
+        tick.textContent = '✓';
+        marks.appendChild(tick);
+      }
+      gutter.appendChild(marks);
+    }
+
+    const body = document.createElement('div');
+    body.className = 'word-para-body';
+    body.innerHTML = para.html || '<p></p>';
+
+    const reviewers = [
+      ...new Set(
+        commentsForParagraph(para.index)
+          .map((c) => String(c.author || '').trim())
+          .filter(Boolean)
+      ),
+    ].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+    if (reviewers.length) {
+      body.classList.add('has-comment');
+      appendCommentMarks(body, reviewers);
+    }
+
+    const sugg = suggestionsForParagraph(para.index);
+    if (sugg.length) {
+      const box = document.createElement('div');
+      box.className = 'word-suggestions';
+      const label = document.createElement('strong');
+      label.textContent = 'Suggestions';
+      box.appendChild(label);
+      for (const s of sugg) {
+        const line = document.createElement('div');
+        line.className = 'word-suggestion-item';
+        line.textContent = `${s.author}: ${s.text}`;
+        box.appendChild(line);
+      }
+      body.appendChild(box);
+    }
+
+    block.append(gutter, body);
+    block.addEventListener('click', () => selectParagraph(para));
+    el.wordDoc.appendChild(block);
+
+    if (para.headingLevel != null && para.headingLevel >= 0) {
+      const link = document.createElement('button');
+      link.type = 'button';
+      link.className = `outline-item level-${para.headingLevel}`;
+      link.textContent = para.text || `(heading ${para.index})`;
+      link.addEventListener('click', () => {
+        selectParagraph(para);
+        block.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+      el.wordOutline.appendChild(link);
+    }
+  }
+}
+
+function selectParagraph(para) {
+  state.selection = {
+    row: para.index,
+    col: null,
+    scope: 'paragraph',
+    paragraphId: para.id,
+  };
+  state.activeSheet = WORD_SHEET;
+  if (el.commentRowScope) el.commentRowScope.checked = true;
+  renderMain();
+  updateSidePanel();
 }
 
 function commentsForCell(sheetName, row, col) {
@@ -503,14 +668,14 @@ function renderGrid() {
 function selectCell(row, col) {
   state.selection = { row, col, scope: 'cell' };
   el.commentRowScope.checked = false;
-  renderGrid();
+  renderMain();
   updateSidePanel();
 }
 
 function selectRow(row) {
   state.selection = { row, col: null, scope: 'row' };
   el.commentRowScope.checked = true;
-  renderGrid();
+  renderMain();
   updateSidePanel();
 }
 
@@ -527,25 +692,59 @@ function colLetter(index) {
 function updateSidePanel() {
   const sheet = currentSheet();
   const sel = state.selection;
-  const enabled = Boolean(sheet && sel);
+  const word = isWordDoc();
+  const enabled = Boolean(
+    sel && (word ? state.document?.paragraphs?.length : sheet)
+  );
 
   el.commentText.disabled = !enabled;
   el.commentCategory.disabled = !enabled;
-  el.commentRowScope.disabled = !enabled;
+  el.commentRowScope.disabled = !enabled || word;
   el.commentSubmit.disabled = !enabled;
   el.suggestionText.disabled = !enabled;
   el.suggestionSubmit.disabled = !enabled;
   el.rowOkCheck.disabled = !enabled;
 
+  if (word) {
+    el.commentRowScope.checked = true;
+    el.commentRowScope.parentElement.hidden = true;
+    if (el.rowOkHint) {
+      el.rowOkHint.textContent =
+        'Mark this paragraph as OK for your review. Multiple reviewers can each tick their own box.';
+    }
+    if (el.rowOkLabel) el.rowOkLabel.textContent = 'This paragraph is OK';
+    if (el.suggestionHint) {
+      el.suggestionHint.innerHTML =
+        'Proposed rewrite for the selected paragraph, attributed to you (shown under the paragraph).';
+    }
+    el.suggestionText.placeholder = 'Proposed rewrite for this paragraph…';
+  } else {
+    el.commentRowScope.parentElement.hidden = false;
+    if (el.rowOkHint) {
+      el.rowOkHint.textContent =
+        'Mark this row as OK for your review. Multiple reviewers can each tick their own box.';
+    }
+    if (el.rowOkLabel) el.rowOkLabel.textContent = 'This line is OK';
+    if (el.suggestionHint) {
+      el.suggestionHint.innerHTML =
+        'Writes into the <strong>Suggestions</strong> column for the selected row, attributed to you.';
+    }
+    el.suggestionText.placeholder = 'Proposed change for this row…';
+  }
+
   if (!enabled) {
-    el.selectionLabel.textContent = 'Select a cell or row';
+    el.selectionLabel.textContent = word
+      ? 'Select a paragraph'
+      : 'Select a cell or row';
     el.rowOkCheck.checked = false;
     el.rowOkList.textContent = '';
     renderComments();
     return;
   }
 
-  if (sel.scope === 'row' || el.commentRowScope.checked) {
+  if (word || sel.scope === 'paragraph') {
+    el.selectionLabel.textContent = `Paragraph ${sel.row}`;
+  } else if (sel.scope === 'row' || el.commentRowScope.checked) {
     el.selectionLabel.textContent = `Row ${sel.row} on “${sheet.name}”`;
   } else {
     el.selectionLabel.textContent = `Cell ${colLetter(sel.col)}${sel.row} on “${sheet.name}”`;
@@ -562,10 +761,12 @@ function renderRowOk() {
     el.rowOkList.textContent = '';
     return;
   }
-  const names = reviewersWhoOked(sheet.name, sel.row);
-  el.rowOkCheck.checked = currentUserOked(sheet.name, sel.row);
+  const sheetName = isWordDoc() ? WORD_SHEET : sheet.name;
+  const names = reviewersWhoOked(sheetName, sel.row);
+  el.rowOkCheck.checked = currentUserOked(sheetName, sel.row);
+  const label = isWordDoc() ? 'paragraph' : 'line';
   if (!names.length) {
-    el.rowOkList.textContent = 'No one has marked this line OK yet.';
+    el.rowOkList.textContent = `No one has marked this ${label} OK yet.`;
   } else if (names.length === 1) {
     el.rowOkList.textContent = `OK: ${names[0]}`;
   } else {
@@ -585,9 +786,14 @@ function renderComments() {
     return;
   }
 
-  const scopeIsRow = el.commentRowScope.checked || sel.scope === 'row';
+  const sheetName = isWordDoc() ? WORD_SHEET : sheet.name;
+  const scopeIsRow =
+    isWordDoc() ||
+    sel.scope === 'paragraph' ||
+    el.commentRowScope.checked ||
+    sel.scope === 'row';
   const comments = (state.document.comments || []).filter((c) => {
-    if (c.sheet !== sheet.name || c.row !== sel.row) return false;
+    if (c.sheet !== sheetName || c.row !== sel.row) return false;
     if (scopeIsRow) return true;
     return c.scope === 'cell' && c.col === sel.col;
   });
@@ -701,7 +907,7 @@ el.changeName.addEventListener('click', () => {
 });
 
 el.commentRowScope.addEventListener('change', () => {
-  if (!state.selection) return;
+  if (!state.selection || isWordDoc()) return;
   if (el.commentRowScope.checked) {
     state.selection = { ...state.selection, scope: 'row', col: null };
   } else if (state.selection.col == null) {
@@ -709,7 +915,7 @@ el.commentRowScope.addEventListener('change', () => {
   } else {
     state.selection = { ...state.selection, scope: 'cell' };
   }
-  renderGrid();
+  renderMain();
   updateSidePanel();
 });
 
@@ -717,18 +923,21 @@ el.commentSubmit.addEventListener('click', async () => {
   const sheet = currentSheet();
   const sel = state.selection;
   const text = el.commentText.value.trim();
-  if (!sheet || !sel || !text) return;
+  if (!sel || !text) return;
+  if (!isWordDoc() && !sheet) return;
 
-  const scope = el.commentRowScope.checked ? 'row' : 'cell';
+  const word = isWordDoc();
+  const scope = word || el.commentRowScope.checked ? 'row' : 'cell';
   const payload = {
     author: state.name,
-    sheet: sheet.name,
+    sheet: word ? WORD_SHEET : sheet.name,
     scope,
     row: sel.row,
     col: scope === 'cell' ? sel.col : null,
     category: selectedCategory(),
     text,
   };
+  if (word && sel.paragraphId) payload.paragraphId = sel.paragraphId;
 
   el.commentSubmit.disabled = true;
   try {
@@ -751,7 +960,7 @@ el.commentSubmit.addEventListener('click', async () => {
       return true;
     });
     el.exportMenu.hidden = false;
-    renderGrid();
+    renderMain();
     renderComments();
   } catch (err) {
     alert(err.message || 'Could not post comment');
@@ -764,7 +973,8 @@ el.suggestionSubmit.addEventListener('click', async () => {
   const sheet = currentSheet();
   const sel = state.selection;
   const text = el.suggestionText.value.trim();
-  if (!sheet || !sel || !text) return;
+  if (!sel || !text) return;
+  if (!isWordDoc() && !sheet) return;
 
   el.suggestionSubmit.disabled = true;
   try {
@@ -773,9 +983,10 @@ el.suggestionSubmit.addEventListener('click', async () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         author: state.name,
-        sheet: sheet.name,
+        sheet: isWordDoc() ? WORD_SHEET : sheet.name,
         row: sel.row,
         text,
+        ...(sel.paragraphId ? { paragraphId: sel.paragraphId } : {}),
       }),
     });
     const body = await readJsonResponse(res);
@@ -796,7 +1007,11 @@ el.suggestionSubmit.addEventListener('click', async () => {
 el.rowOkCheck.addEventListener('change', async () => {
   const sheet = currentSheet();
   const sel = state.selection;
-  if (!sheet || !sel || !state.name) {
+  if (!sel || !state.name) {
+    el.rowOkCheck.checked = false;
+    return;
+  }
+  if (!isWordDoc() && !sheet) {
     el.rowOkCheck.checked = false;
     return;
   }
@@ -808,7 +1023,7 @@ el.rowOkCheck.addEventListener('change', async () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         author: state.name,
-        sheet: sheet.name,
+        sheet: isWordDoc() ? WORD_SHEET : sheet.name,
         row: sel.row,
         ok: wantOk,
       }),
@@ -822,7 +1037,7 @@ el.rowOkCheck.addEventListener('change', async () => {
     if (body.document) applyDocument(body.document);
     else {
       el.exportMenu.hidden = false;
-      renderGrid();
+      renderMain();
       renderRowOk();
     }
   } catch (err) {
@@ -855,8 +1070,8 @@ el.fileInput.addEventListener('change', async () => {
   const file = el.fileInput.files && el.fileInput.files[0];
   el.fileInput.value = '';
   if (!file) return;
-  if (!/\.xlsx$/i.test(file.name)) {
-    alert('Please upload an .xlsx file.');
+  if (!/\.(xlsx|docx)$/i.test(file.name)) {
+    alert('Please upload an .xlsx or .docx file.');
     return;
   }
   const form = new FormData();
