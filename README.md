@@ -98,10 +98,10 @@ Excel: one row per comment; if several suggestions share the row, extra rows rep
 
 | Mode | How it is detected | Identity |
 |------|--------------------|----------|
-| Corporate self-host | `CURSOR_APP_ID` and `VERCEL` unset | Typed display name only |
-| Grok Build / Cursor hosted | `CURSOR_APP_ID` or `VERCEL` set | Signed-in Cursor viewer required for writes and `/ws` |
+| Corporate self-host | `PEER_REVIEW_SELF_HOST=1` (`npm start` sets this) | Typed display name only |
+| Grok Build / Cursor hosted | Self-host flag unset (default; fail closed) | Signed-in Cursor person required for document read/write and `/ws` |
 
-On hosted apps there is no seeded sample (empty until someone uploads). Writes, download, and export require a signed-in Cursor person (private or team visibility). The first uploader owns replace/clear rights; ownership cannot be released. Self-host keeps the sample seed and name-only access with no ownership lock.
+On hosted apps there is no seeded sample (empty until someone uploads). Document load, writes, download, and export require a signed-in Cursor person (private or team visibility). The first uploader owns replace/clear rights; ownership cannot be released. Self-host keeps the sample seed and name-only access with no ownership lock.
 
 ## Notes
 

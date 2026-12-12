@@ -84,14 +84,23 @@ function assertRate(buckets, key, windowMs, max, message) {
   }
 }
 
+/**
+ * Corporate intranet opt-in: name-only, no Cursor JWT.
+ * Must be set explicitly (`PEER_REVIEW_SELF_HOST=1`); missing env never opens the app.
+ */
+function isSelfHostOpen() {
+  return (
+    typeof process.env.PEER_REVIEW_SELF_HOST === 'string' &&
+    process.env.PEER_REVIEW_SELF_HOST.trim() === '1'
+  );
+}
+
+/**
+ * Fail closed: unless self-host is opted in, treat as hosted and require a
+ * verified Cursor person (covers Grok/Vercel and any ambiguous env).
+ */
 function isCursorHosted() {
-  const appId =
-    typeof process.env.CURSOR_APP_ID === 'string'
-      ? process.env.CURSOR_APP_ID.trim()
-      : '';
-  const vercel =
-    typeof process.env.VERCEL === 'string' ? process.env.VERCEL.trim() : '';
-  return appId !== '' || vercel !== '';
+  return !isSelfHostOpen();
 }
 
 async function identityApi() {
@@ -102,12 +111,12 @@ async function identityApi() {
 }
 
 /**
- * Self-host: open (name-only).
- * Hosted writes: require a verified Cursor person JWT (private/team apps).
- * Public hosted apps do not receive person tokens — mutating routes return 401.
+ * Self-host (PEER_REVIEW_SELF_HOST=1): open (name-only).
+ * Otherwise: require a verified non-simulated Cursor person JWT for every
+ * document read/write. Public hosts without person tokens get 401.
  */
 async function accessMode(request) {
-  if (!isCursorHosted()) return { mode: 'open', identity: null };
+  if (isSelfHostOpen()) return { mode: 'open', identity: null };
   const { getIdentity } = await identityApi();
   const identity = await getIdentity(request);
   if (
@@ -333,8 +342,10 @@ async function handleMe(request) {
   });
 }
 
-async function handleDocumentGet() {
+async function handleDocumentGet(request) {
   await ensureSeeded();
+  const access = await accessMode(request);
+  if (access.mode === 'denied') return access.response;
   return json(200, publicDocument(await loadDocument()));
 }
 
