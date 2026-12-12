@@ -74,15 +74,29 @@ Excel: one row per comment; if several suggestions share the row, extra rows rep
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/document` | Current workbook model + comments + suggestions |
-| POST | `/api/upload` | Multipart `.xlsx` upload (`file` field) |
+| POST | `/api/upload` | Multipart `.xlsx` upload (`file` field); clears review data |
+| POST | `/api/release-upload` | Hosted: clear workbook ownership so another viewer can replace |
+| POST | `/api/clear-review` | Clear comments/suggestions without replacing the file |
 | POST | `/api/comments` | Add a cell/row comment (`category`: `min` / `maj` / `cmt`) |
 | POST | `/api/suggestions` | Add/replace a row suggestion for the author |
-| GET | `/api/download` | Download workbook with suggestions column |
-| GET | `/api/export?format=json\|xlsx` | Export comments with nested suggestions |
+| GET | `/api/download` | Download workbook with suggestions column (rate-limited) |
+| GET | `/api/export?format=json\|xlsx` | Export comments with nested suggestions (rate-limited) |
 | WS | `/ws` | Live document / comment / suggestion / presence |
+
+## Hosting modes
+
+| Mode | How it is detected | Identity |
+|------|--------------------|----------|
+| Corporate self-host | `CURSOR_APP_ID` and `VERCEL` unset | Typed display name only |
+| Grok Build / Cursor hosted | `CURSOR_APP_ID` or `VERCEL` set | Signed-in Cursor viewer required for writes and `/ws` |
+
+On hosted apps, the first person to replace the seeded sample owns further uploads. Any signed-in teammate can `POST /api/release-upload` if that owner is unavailable. Self-host never sets upload ownership.
 
 ## Notes
 
-- Access control is network reachability only.
-- Uploading a new workbook keeps comments/suggestions only for sheet names that still exist.
+- Access control on self-host is network reachability only.
+- Uploading a new workbook **clears** comments and suggestions (review caps reset with the document).
+- `POST /api/clear-review` clears review data without replacing the file (hosted: owner or unowned).
+- WebSocket `/ws` caps concurrent connections and message size; hosted requires sign-in.
+- Download/export endpoints are rate-limited and short-cache rebuilt workbooks.
 - Optionally write a local `sample/sample-review.xlsx` with `npm run make-sample` (runtime does not require that file).

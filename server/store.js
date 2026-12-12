@@ -78,6 +78,16 @@ function hasWorkbook() {
   return fs.existsSync(WORKBOOK_PATH);
 }
 
+/**
+ * Persist a new workbook. Always clears comments and suggestions so review
+ * caps reset with each replace (sheet names may change; stale review data
+ * must not survive).
+ *
+ * Ownership (hosted):
+ * - `uploaderSub` string → set / take ownership
+ * - `null` → leave ownership unset (sample seed / self-host)
+ * - `undefined` → keep existing uploaderSub
+ */
 function saveWorkbookBuffer(buffer, filename, sheets, uploaderSub) {
   ensureDataDir();
   fs.writeFileSync(WORKBOOK_PATH, buffer);
@@ -85,13 +95,31 @@ function saveWorkbookBuffer(buffer, filename, sheets, uploaderSub) {
   meta.filename = filename;
   meta.uploadedAt = new Date().toISOString();
   meta.sheets = sheets;
-  if (uploaderSub) {
-    meta.uploaderSub = uploaderSub;
+  if (uploaderSub !== undefined) {
+    meta.uploaderSub = uploaderSub || null;
   }
-  // Keep existing comments/suggestions only if sheet names still match; otherwise reset.
-  const sheetNames = new Set(sheets.map((s) => s.name));
-  meta.comments = meta.comments.filter((c) => sheetNames.has(c.sheet));
-  meta.suggestions = meta.suggestions.filter((s) => sheetNames.has(s.sheet));
+  meta.comments = [];
+  meta.suggestions = [];
+  saveMeta(meta);
+  return meta;
+}
+
+/** Clear comments and suggestions without changing the workbook bytes. */
+function clearReviewData() {
+  const meta = loadMeta();
+  meta.comments = [];
+  meta.suggestions = [];
+  saveMeta(meta);
+  return meta;
+}
+
+/**
+ * Drop workbook ownership so another hosted viewer can replace the file.
+ * Does not delete the workbook or review data by itself.
+ */
+function releaseUploadOwner() {
+  const meta = loadMeta();
+  meta.uploaderSub = null;
   saveMeta(meta);
   return meta;
 }
@@ -181,6 +209,8 @@ module.exports = {
   saveMeta,
   hasWorkbook,
   saveWorkbookBuffer,
+  clearReviewData,
+  releaseUploadOwner,
   readWorkbookBuffer,
   addComment,
   addSuggestion,
