@@ -63,14 +63,10 @@ function binary(status, buffer, filename, contentType) {
   });
 }
 
-function clientKey(request, identity) {
+function clientKey(_request, identity) {
   if (identity && identity.sub) return `sub:${identity.sub}`;
-  const xf = request.headers.get('x-forwarded-for');
-  const ip =
-    (xf && xf.split(',')[0].trim()) ||
-    request.headers.get('x-real-ip') ||
-    'unknown';
-  return `ip:${ip}`;
+  // Do not trust client-supplied X-Forwarded-For / X-Real-IP for rate limits.
+  return 'shared:anonymous';
 }
 
 function assertRate(buckets, key, windowMs, max, message) {
@@ -106,14 +102,9 @@ async function identityApi() {
 }
 
 /**
- * Sentinel owner for public hosted one-shot uploads (no person JWT).
- * Never matches a real Cursor `sub`, so the workbook cannot be replaced later.
- */
-const PUBLIC_LOCK_OWNER = 'public:locked';
-
-/**
- * Identity mode when a verified person JWT is present (private/team apps).
- * Open mode for self-host and for public hosted apps (no person header).
+ * Self-host: open (name-only).
+ * Hosted writes: require a verified Cursor person JWT (private/team apps).
+ * Public hosted apps do not receive person tokens — mutating routes return 401.
  */
 async function accessMode(request) {
   if (!isCursorHosted()) return { mode: 'open', identity: null };
@@ -126,7 +117,18 @@ async function accessMode(request) {
   ) {
     return { mode: 'identity', identity };
   }
-  return { mode: 'open', identity: null };
+  return {
+    mode: 'denied',
+    identity: null,
+    response: json(401, {
+      error: 'Sign-in required',
+      reason: identity.verified
+        ? identity.kind === 'key'
+          ? 'key_not_allowed'
+          : 'simulated_identity'
+        : identity.reason || 'missing_header',
+    }),
+  };
 }
 
 function stripAuthorSub(item) {
@@ -314,13 +316,12 @@ async function handleMe(request) {
   const { getIdentity } = await identityApi();
   const identity = await getIdentity(request);
   if (!identity.verified || identity.kind === 'key' || identity.simulated) {
-    // Public apps typically have no person JWT — client stays name-only.
+    // Hosted collaboration needs a person JWT (private/team visibility).
     return json(200, {
-      authRequired: false,
+      authRequired: true,
       verified: false,
       name: null,
       claimedName: null,
-      hostedPublic: true,
     });
   }
   return json(200, {
@@ -341,6 +342,7 @@ async function handleDownload(request) {
   await ensureSeeded();
   try {
     const access = await accessMode(request);
+    if (access.mode === 'denied') return access.response;
     assertRate(
       exportBuckets,
       clientKey(request, access.identity),
@@ -364,6 +366,7 @@ async function handleExport(request) {
   await ensureSeeded();
   try {
     const access = await accessMode(request);
+    if (access.mode === 'denied') return access.response;
     assertRate(
       exportBuckets,
       clientKey(request, access.identity),
@@ -405,6 +408,7 @@ async function handleUpload(request) {
   await ensureSeeded();
   try {
     const access = await accessMode(request);
+    if (access.mode === 'denied') return access.response;
     assertRate(
       uploadBuckets,
       clientKey(request, access.identity),
@@ -417,37 +421,19 @@ async function handleUpload(request) {
     const meta = await store.loadMeta();
     let nextOwner = null;
 
-    if (isCursorHosted()) {
-      if (access.mode === 'identity') {
-        // Private/team: only the recorded owner may replace. Unowned existing
-        // workbooks cannot be claimed (closes the seed / release hole).
-        if (has) {
-          if (
-            !meta.uploaderSub ||
-            meta.uploaderSub === PUBLIC_LOCK_OWNER ||
-            meta.uploaderSub !== access.identity.sub
-          ) {
-            return json(403, {
-              error:
-                'Only the person who uploaded this workbook can replace it',
-            });
-          }
-        }
-        nextOwner = access.identity.sub;
-      } else {
-        // Public hosted (no person JWT): one-shot upload when empty, then locked.
-        if (has) {
+    if (access.mode === 'identity') {
+      // Only the recorded owner may replace. Unowned existing workbooks
+      // cannot be claimed (closes the seed / release hole).
+      if (has) {
+        if (!meta.uploaderSub || meta.uploaderSub !== access.identity.sub) {
           return json(403, {
-            error:
-              'A workbook is already uploaded and cannot be replaced on this host',
+            error: 'Only the person who uploaded this workbook can replace it',
           });
         }
-        nextOwner = PUBLIC_LOCK_OWNER;
       }
-    } else {
-      // Corporate self-host: name-only, no ownership lock.
-      nextOwner = null;
+      nextOwner = access.identity.sub;
     }
+    // Self-host (open): name-only, no ownership lock — nextOwner stays null.
 
     const ab = await request.arrayBuffer();
     if (ab.byteLength > MAX_UPLOAD_BYTES) {
@@ -480,6 +466,7 @@ async function handleReviewer(request) {
   await ensureSeeded();
   try {
     const access = await accessMode(request);
+    if (access.mode === 'denied') return access.response;
     const body = await request.json();
     if (access.mode !== 'identity') {
       const name = authorFromBody(body);
@@ -519,6 +506,7 @@ async function handleClearReview(request) {
   await ensureSeeded();
   try {
     const access = await accessMode(request);
+    if (access.mode === 'denied') return access.response;
     assertRate(
       writeBuckets,
       clientKey(request, access.identity),
@@ -526,19 +514,9 @@ async function handleClearReview(request) {
       WRITE_RATE_MAX,
       'Too many writes; try again shortly'
     );
-    if (isCursorHosted()) {
-      // Hosted: only the real workbook owner may wipe everyone's reviews.
-      if (access.mode !== 'identity') {
-        return json(403, {
-          error: 'Sign-in required to clear review data',
-        });
-      }
+    if (access.mode === 'identity') {
       const meta = await store.loadMeta();
-      if (
-        !meta.uploaderSub ||
-        meta.uploaderSub === PUBLIC_LOCK_OWNER ||
-        meta.uploaderSub !== access.identity.sub
-      ) {
+      if (!meta.uploaderSub || meta.uploaderSub !== access.identity.sub) {
         return json(403, {
           error: 'Only the workbook owner can clear review data',
         });
@@ -558,6 +536,7 @@ async function handleComments(request) {
   await ensureSeeded();
   try {
     const access = await accessMode(request);
+    if (access.mode === 'denied') return access.response;
     assertRate(
       writeBuckets,
       clientKey(request, access.identity),
@@ -629,6 +608,7 @@ async function handleSuggestions(request) {
   await ensureSeeded();
   try {
     const access = await accessMode(request);
+    if (access.mode === 'denied') return access.response;
     assertRate(
       writeBuckets,
       clientKey(request, access.identity),

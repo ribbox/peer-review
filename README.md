@@ -101,13 +101,13 @@ Excel: one row per comment; if several suggestions share the row, extra rows rep
 | Corporate self-host | `CURSOR_APP_ID` and `VERCEL` unset | Typed display name only |
 | Grok Build / Cursor hosted | `CURSOR_APP_ID` or `VERCEL` set | Signed-in Cursor viewer required for writes and `/ws` |
 
-On hosted apps there is no seeded sample (empty until someone uploads). With Cursor sign-in, the first uploader owns replace/clear rights; ownership cannot be released. On a public host without a person identity, the first upload is one-shot and then locked. Self-host keeps the sample seed and name-only access with no ownership lock.
+On hosted apps there is no seeded sample (empty until someone uploads). Writes, download, and export require a signed-in Cursor person (private or team visibility). The first uploader owns replace/clear rights; ownership cannot be released. Self-host keeps the sample seed and name-only access with no ownership lock.
 
 ## Notes
 
 - Access control on self-host is network reachability only.
 - Uploading a new workbook **clears** comments and suggestions (review caps reset with the document).
-- `POST /api/clear-review` clears review data without replacing the file (hosted: owner or unowned).
+- `POST /api/clear-review` clears review data without replacing the file (hosted: workbook owner only).
 - WebSocket `/ws` caps concurrent connections and message size; hosted requires sign-in.
-- Download/export endpoints are rate-limited and short-cache rebuilt workbooks.
+- Download/export endpoints are rate-limited (by signed-in subject on hosted) and short-cache rebuilt workbooks.
 - Optionally write a local `sample/sample-review.xlsx` with `npm run make-sample` (runtime does not require that file).
