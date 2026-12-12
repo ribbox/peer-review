@@ -1,7 +1,7 @@
 'use strict';
 
 const ExcelJS = require('exceljs');
-const JSZip = require('jszip');
+const { assertSafeZipBuffer } = require('./zip-guard');
 
 const SUGGESTIONS_HEADER = 'Suggestions';
 
@@ -14,39 +14,10 @@ const MAX_TOTAL_CELLS = 250_000;
 
 /**
  * Reject zip bombs / oversized workbook packages before ExcelJS expands them.
+ * Inflates every member with a hard output cap; never trusts declared sizes.
  */
-async function assertSafeXlsxBuffer(buffer) {
-  let zip;
-  try {
-    zip = await JSZip.loadAsync(buffer, { checkCRC32: false });
-  } catch {
-    const err = new Error('Invalid or corrupted .xlsx file');
-    err.status = 400;
-    throw err;
-  }
-
-  let total = 0;
-  const names = Object.keys(zip.files);
-  for (const name of names) {
-    const entry = zip.files[name];
-    if (entry.dir) continue;
-    // Prefer declared uncompressed size when present; otherwise inflate with a cap.
-    const declared =
-      entry._data && typeof entry._data.uncompressedSize === 'number'
-        ? entry._data.uncompressedSize
-        : null;
-    if (declared != null) {
-      total += declared;
-    } else {
-      const data = await entry.async('uint8array');
-      total += data.byteLength;
-    }
-    if (total > MAX_UNCOMPRESSED_BYTES) {
-      const err = new Error('Workbook is too large to process');
-      err.status = 413;
-      throw err;
-    }
-  }
+function assertSafeXlsxBuffer(buffer) {
+  assertSafeZipBuffer(buffer, MAX_UNCOMPRESSED_BYTES);
 }
 
 /**
@@ -54,7 +25,7 @@ async function assertSafeXlsxBuffer(buffer) {
  * Ensures each sheet has a trailing "Suggestions" column.
  */
 async function parseWorkbook(buffer) {
-  await assertSafeXlsxBuffer(buffer);
+  assertSafeXlsxBuffer(buffer);
 
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(buffer);

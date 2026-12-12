@@ -15,6 +15,37 @@ const {
 const PORT = Number(process.env.PORT) || 3847;
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const MAX_JSON_BODY_BYTES = 8 * 1024;
+const WRITE_RATE_WINDOW_MS = 60_000;
+const WRITE_RATE_MAX = 60;
+
+/** @type {Map<string, { start: number, count: number }>} */
+const writeBuckets = new Map();
+
+function clientKey(req, identity) {
+  if (identity && identity.sub) return `sub:${identity.sub}`;
+  const xf = req.headers['x-forwarded-for'];
+  const ip =
+    (typeof xf === 'string' && xf.split(',')[0].trim()) ||
+    req.socket?.remoteAddress ||
+    'unknown';
+  return `ip:${ip}`;
+}
+
+function assertWriteRate(key) {
+  const now = Date.now();
+  let bucket = writeBuckets.get(key);
+  if (!bucket || now - bucket.start > WRITE_RATE_WINDOW_MS) {
+    bucket = { start: now, count: 0 };
+    writeBuckets.set(key, bucket);
+  }
+  bucket.count += 1;
+  if (bucket.count > WRITE_RATE_MAX) {
+    const err = new Error('Too many writes; try again shortly');
+    err.status = 429;
+    throw err;
+  }
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -411,7 +442,8 @@ async function handleApi(req, res, pathname) {
     const gate = await hostedGate(req, res);
     if (gate === null) return;
     try {
-      const raw = await readBody(req, 64 * 1024);
+      assertWriteRate(clientKey(req, gate.identity));
+      const raw = await readBody(req, MAX_JSON_BODY_BYTES);
       const body = JSON.parse(raw.toString('utf8'));
 
       let author;
@@ -477,7 +509,8 @@ async function handleApi(req, res, pathname) {
     const gate = await hostedGate(req, res);
     if (gate === null) return;
     try {
-      const raw = await readBody(req, 64 * 1024);
+      assertWriteRate(clientKey(req, gate.identity));
+      const raw = await readBody(req, MAX_JSON_BODY_BYTES);
       const body = JSON.parse(raw.toString('utf8'));
 
       let author;
@@ -516,7 +549,19 @@ async function handleApi(req, res, pathname) {
         createdAt: new Date().toISOString(),
       };
       store.addSuggestion(suggestion);
-      const doc = await loadDocument(true);
+      const meta = store.loadMeta();
+      let doc;
+      if (cachedDoc && cachedDoc.hasDocument) {
+        cachedDoc.suggestions = meta.suggestions;
+        cachedDoc.comments = meta.comments;
+        cachedDoc.sheets = applySuggestionsToSheets(
+          cachedDoc.sheets,
+          meta.suggestions
+        );
+        doc = cachedDoc;
+      } else {
+        doc = await loadDocument(true);
+      }
       broadcast({ type: 'suggestion', suggestion, document: doc });
       sendJson(res, 201, { suggestion, document: doc });
     } catch (err) {
@@ -586,17 +631,20 @@ wss.on('connection', (ws) => {
 
 async function maybeSeedSample() {
   if (store.hasWorkbook()) return;
-  const samplePath = path.join(__dirname, '..', 'sample', 'sample-review.xlsx');
-  if (!fs.existsSync(samplePath)) return;
-  const buffer = fs.readFileSync(samplePath);
+  const dataPath = path.join(__dirname, '..', 'sample', 'sample-data.json');
+  if (!fs.existsSync(dataPath)) return;
+  const data = JSON.parse(fs.readFileSync(dataPath, 'utf8'));
+  const { buildFromData } = require('../scripts/make-sample');
+  const buffer = await buildFromData(data);
   const parsed = await parseWorkbook(buffer);
+  const filename = data.filename || 'sample-review.xlsx';
   store.saveWorkbookBuffer(
     buffer,
-    'sample-review.xlsx',
+    filename,
     parsed.sheets.map((s) => ({ name: s.name })),
     null
   );
-  console.log('Seeded sample workbook from sample/sample-review.xlsx');
+  console.log('Seeded sample workbook from sample/sample-data.json');
 }
 
 async function main() {

@@ -4,43 +4,32 @@ const fs = require('fs');
 const path = require('path');
 const ExcelJS = require('exceljs');
 
-async function main() {
-  const outDir = path.join(__dirname, '..', 'sample');
-  fs.mkdirSync(outDir, { recursive: true });
-
+async function buildFromData(data) {
   const wb = new ExcelJS.Workbook();
-
-  const budget = wb.addWorksheet('Budget');
-  budget.addRows([
-    ['Item', 'Owner', 'Amount', 'Status'],
-    ['Cloud hosting', 'Ops', 42000, 'Draft'],
-    ['Training budget', 'HR', 15000, 'Draft'],
-    ['Laptop refresh', 'IT', 68000, 'Needs review'],
-    ['Conference travel', 'Marketing', 22000, 'Draft'],
-  ]);
-
-  const risks = wb.addWorksheet('Risks');
-  risks.addRows([
-    ['Risk', 'Likelihood', 'Impact', 'Mitigation'],
-    ['Vendor lock-in', 'Medium', 'High', 'Multi-cloud spike'],
-    ['Key-person dependency', 'High', 'Medium', 'Pair coverage'],
-    ['Data retention gaps', 'Low', 'High', 'Policy update Q2'],
-  ]);
-
-  const people = wb.addWorksheet('People');
-  people.addRows([
-    ['Name', 'Role', 'Team', 'Location'],
-    ['Sam Rivera', 'Review lead', 'Finance', 'Melbourne'],
-    ['Jordan Lee', 'Contributor', 'Ops', 'Sydney'],
-    ['Priya Nair', 'Contributor', 'IT', 'Brisbane'],
-  ]);
-
-  const outPath = path.join(outDir, 'sample-review.xlsx');
-  await wb.xlsx.writeFile(outPath);
-  console.log('Wrote', outPath);
+  for (const sheet of data.sheets) {
+    const ws = wb.addWorksheet(sheet.name.slice(0, 31));
+    for (const row of sheet.rows) {
+      ws.addRow(row);
+    }
+  }
+  return Buffer.from(await wb.xlsx.writeBuffer());
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+async function main() {
+  const sampleDir = path.join(__dirname, '..', 'sample');
+  const dataPath = path.join(sampleDir, 'sample-data.json');
+  const data = JSON.parse(fs.readFileSync(dataPath, 'utf8'));
+  const buffer = await buildFromData(data);
+  const outPath = path.join(sampleDir, data.filename || 'sample-review.xlsx');
+  fs.writeFileSync(outPath, buffer);
+  console.log('Wrote', outPath, '(optional local artifact; runtime seeds from sample-data.json)');
+}
+
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
+
+module.exports = { buildFromData };

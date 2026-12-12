@@ -7,6 +7,9 @@ const DATA_DIR = path.join(__dirname, '..', 'data');
 const META_PATH = path.join(DATA_DIR, 'document.json');
 const WORKBOOK_PATH = path.join(DATA_DIR, 'workbook.xlsx');
 
+const MAX_COMMENTS = 2_000;
+const MAX_SUGGESTIONS = 2_000;
+
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -88,6 +91,11 @@ function readWorkbookBuffer() {
 
 function addComment(comment) {
   const meta = loadMeta();
+  if (meta.comments.length >= MAX_COMMENTS) {
+    const err = new Error(`Comment limit reached (max ${MAX_COMMENTS})`);
+    err.status = 429;
+    throw err;
+  }
   meta.comments.push(comment);
   saveMeta(meta);
   return comment;
@@ -96,7 +104,7 @@ function addComment(comment) {
 function addSuggestion(suggestion) {
   const meta = loadMeta();
   // One suggestion per sheet+row from a given reviewer replaces prior.
-  meta.suggestions = meta.suggestions.filter(
+  const next = meta.suggestions.filter(
     (s) =>
       !(
         s.sheet === suggestion.sheet &&
@@ -106,7 +114,13 @@ function addSuggestion(suggestion) {
           : s.author === suggestion.author)
       )
   );
-  meta.suggestions.push(suggestion);
+  if (next.length >= MAX_SUGGESTIONS) {
+    const err = new Error(`Suggestion limit reached (max ${MAX_SUGGESTIONS})`);
+    err.status = 429;
+    throw err;
+  }
+  next.push(suggestion);
+  meta.suggestions = next;
   saveMeta(meta);
   return suggestion;
 }
@@ -149,6 +163,8 @@ function workbookPath() {
 
 module.exports = {
   DATA_DIR,
+  MAX_COMMENTS,
+  MAX_SUGGESTIONS,
   loadMeta,
   saveMeta,
   hasWorkbook,

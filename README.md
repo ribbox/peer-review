@@ -32,7 +32,7 @@ npm start
 
 Open **http://localhost:3847** (override with `PORT=8080 npm start`).
 
-On first start, if no workbook is stored yet, the server seeds `sample/sample-review.xlsx`.
+On first start, if no workbook is stored yet, the server builds a sample workbook from inspectable `sample/sample-data.json`.
 
 ## How it works
 
@@ -70,4 +70,4 @@ On first start, if no workbook is stored yet, the server seeds `sample/sample-re
 
 - Access control is network reachability only.
 - Uploading a new workbook keeps comments/suggestions only for sheet names that still exist.
-- Regenerate the sample file with `npm run make-sample` when dependencies are available.
+- Optionally write a local `sample/sample-review.xlsx` with `npm run make-sample` (runtime does not require that file).
