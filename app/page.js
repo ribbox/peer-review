@@ -53,7 +53,7 @@ export default function Page() {
                 accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
               />
             </label>
-            <a id="download-link" className="ghost-btn" href="/api/download" hidden>
+            <a id="download-link" className="ghost-btn" href="api/download" hidden>
               Download
             </a>
             <div id="export-menu" className="export-menu" hidden>
@@ -68,13 +68,13 @@ export default function Page() {
               </button>
               <div id="export-dropdown" className="export-dropdown" hidden>
                 <a
-                  href="/api/export?format=json"
+                  href="api/export?format=json"
                   download="peer-review-comments.json"
                 >
                   JSON (nested)
                 </a>
                 <a
-                  href="/api/export?format=xlsx"
+                  href="api/export?format=xlsx"
                   download="peer-review-comments.xlsx"
                 >
                   Excel (.xlsx)
@@ -185,7 +185,7 @@ export default function Page() {
         </main>
       </div>
 
-      <script src="/app.js" defer />
+      <script src="app.js" defer />
     </>
   );
 }

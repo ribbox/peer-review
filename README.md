@@ -44,6 +44,26 @@ docker compose up --build -d
 
 Compose publishes **`3847:3847`** on all host interfaces. Open **http://localhost:3847** on the Docker host, or `http://<host-lan-ip>:3847` from another device on the same network (for example `http://192.168.4.10:3847`). Workbook bytes and reviews persist in the `peer-review-data` volume (`/app/data` in the container). Override the published port with Compose port mapping if needed. Image sets `PEER_REVIEW_SELF_HOST=1` and `HOST=0.0.0.0` so the container stays in name-only intranet mode and accepts LAN connections.
 
+#### Reverse proxy under a subpath (Caddy)
+
+Asset, API, and WebSocket URLs are **relative** (resolved via `<base href>`). Behind Caddy `handle_path` (prefix stripped before the container), set the public prefix so the browser still requests `/peer/...`:
+
+```bash
+PEER_REVIEW_BASE_PATH=/peer npm start
+# or in compose.yaml:
+# PEER_REVIEW_BASE_PATH: "/peer"
+```
+
+Example Caddy site snippet (no extra rewrite rules beyond `handle_path`):
+
+```caddy
+handle_path /peer* {
+	reverse_proxy 127.0.0.1:3847
+}
+```
+
+Leave `PEER_REVIEW_BASE_PATH` unset (or empty) when serving at the site root.
+
 ### Grok Build / Next hosting
 
 Published apps use Next.js App Router API routes (`app/api/*`) plus Postgres (`cursor-app.json`). Locally you can exercise that path with:
