@@ -11,6 +11,7 @@ const WORKBOOK_PATH = path.join(DATA_DIR, 'workbook.xlsx');
 
 const MAX_COMMENTS = 2_000;
 const MAX_SUGGESTIONS = 2_000;
+const MAX_ROW_OKS = 5_000;
 const MAX_COMMENTS_PER_AUTHOR = 100;
 const MAX_SUGGESTIONS_PER_AUTHOR = 100;
 
@@ -37,6 +38,7 @@ function defaultMeta() {
     sheets: [],
     comments: [],
     suggestions: [],
+    rowOks: [],
     reviewers: {},
   };
 }
@@ -58,6 +60,7 @@ function normalizeMeta(parsed) {
       ? parsed.comments.map(normalizeComment)
       : [],
     suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : [],
+    rowOks: Array.isArray(parsed.rowOks) ? parsed.rowOks : [],
     sheets: Array.isArray(parsed.sheets) ? parsed.sheets : [],
     reviewers:
       parsed.reviewers && typeof parsed.reviewers === 'object'
@@ -133,6 +136,7 @@ async function saveWorkbookBuffer(buffer, filename, sheets, uploaderSub) {
   }
   meta.comments = [];
   meta.suggestions = [];
+  meta.rowOks = [];
 
   if (useDatabase()) {
     await sql(
@@ -158,6 +162,7 @@ async function clearReviewData() {
   const meta = await loadMeta();
   meta.comments = [];
   meta.suggestions = [];
+  meta.rowOks = [];
   await saveMeta(meta);
   return meta;
 }
@@ -234,6 +239,34 @@ async function addSuggestion(suggestion) {
   return suggestion;
 }
 
+/**
+ * Toggle a reviewer's "line OK" mark for a sheet row.
+ * Each reviewer may have at most one OK per sheet+row; ok=false removes it.
+ */
+async function setRowOk(entry, ok) {
+  const meta = await loadMeta();
+  const sameAuthor = (existing) =>
+    existing.sheet === entry.sheet &&
+    existing.row === entry.row &&
+    (entry.authorSub
+      ? existing.authorSub === entry.authorSub
+      : String(existing.author || '').toLowerCase() ===
+        String(entry.author || '').toLowerCase());
+
+  let next = (meta.rowOks || []).filter((o) => !sameAuthor(o));
+  if (ok) {
+    if (next.length >= MAX_ROW_OKS) {
+      const err = new Error(`Row OK limit reached (max ${MAX_ROW_OKS})`);
+      err.status = 429;
+      throw err;
+    }
+    next.push(entry);
+  }
+  meta.rowOks = next;
+  await saveMeta(meta);
+  return ok ? entry : null;
+}
+
 async function claimReviewerName(sub, name) {
   const cleaned = String(name || '').trim().slice(0, 80);
   if (!sub || !cleaned) {
@@ -270,6 +303,7 @@ module.exports = {
   DATA_DIR,
   MAX_COMMENTS,
   MAX_SUGGESTIONS,
+  MAX_ROW_OKS,
   MAX_COMMENTS_PER_AUTHOR,
   MAX_SUGGESTIONS_PER_AUTHOR,
   loadMeta,
@@ -281,6 +315,7 @@ module.exports = {
   readWorkbookBuffer,
   addComment,
   addSuggestion,
+  setRowOk,
   claimReviewerName,
   getReviewerName,
   workbookPath,

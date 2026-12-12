@@ -152,6 +152,7 @@ function publicDocument(doc) {
     ...doc,
     comments: (doc.comments || []).map(stripAuthorSub),
     suggestions: (doc.suggestions || []).map(stripAuthorSub),
+    rowOks: (doc.rowOks || []).map(stripAuthorSub),
   };
 }
 
@@ -199,6 +200,7 @@ async function loadDocument(force) {
         sheets: [],
         comments: meta.comments,
         suggestions: meta.suggestions,
+        rowOks: meta.rowOks,
       };
       return cachedDoc;
     }
@@ -219,6 +221,7 @@ async function loadDocument(force) {
       sheets: applySuggestionsToSheets(parsed.sheets, meta.suggestions),
       comments: meta.comments,
       suggestions: meta.suggestions,
+      rowOks: meta.rowOks,
     };
     return cachedDoc;
   })();
@@ -672,6 +675,63 @@ async function handleSuggestions(request) {
   }
 }
 
+async function handleRowOks(request) {
+  await ensureSeeded();
+  try {
+    const access = await accessMode(request);
+    if (access.mode === 'denied') return access.response;
+    assertRate(
+      writeBuckets,
+      clientKey(request, access.identity),
+      WRITE_RATE_WINDOW_MS,
+      WRITE_RATE_MAX,
+      'Too many writes; try again shortly'
+    );
+    const raw = Buffer.from(await request.arrayBuffer());
+    if (raw.length > MAX_JSON_BODY_BYTES) {
+      return json(413, { error: 'Payload too large' });
+    }
+    const body = JSON.parse(raw.toString('utf8'));
+    let author;
+    let authorSub = null;
+    if (access.mode === 'identity') {
+      author = await store.getReviewerName(access.identity.sub);
+      if (!author) {
+        return json(400, { error: 'Claim a display name before marking OK' });
+      }
+      authorSub = access.identity.sub;
+    } else {
+      author = authorFromBody(body);
+    }
+    const sheet = String(body.sheet || '').trim();
+    const row = Number(body.row);
+    const ok = body.ok !== false && body.ok !== 'false' && body.ok !== 0;
+    if (!sheet || !Number.isFinite(row) || row < 1) {
+      return json(400, { error: 'sheet and row are required' });
+    }
+    const entry = {
+      id: newId(),
+      author,
+      authorSub,
+      sheet,
+      row,
+      createdAt: new Date().toISOString(),
+    };
+    const saved = await store.setRowOk(entry, Boolean(ok));
+    cachedDoc = null;
+    const doc = publicDocument(await loadDocument(true));
+    return json(ok ? 201 : 200, {
+      ok: Boolean(ok),
+      rowOk: saved ? stripAuthorSub(saved) : null,
+      document: doc,
+    });
+  } catch (err) {
+    return json(err.status || 400, {
+      error: err.message || 'Invalid row OK',
+    });
+  }
+}
+
 module.exports = {
   handleMe,
   handleDocumentGet,
@@ -683,6 +743,7 @@ module.exports = {
   handleClearReview,
   handleComments,
   handleSuggestions,
+  handleRowOks,
   ensureSeeded,
   loadDocument,
   publicDocument,

@@ -80,10 +80,11 @@ Corporate self-host keeps `npm start` (Node HTTP + WebSocket, file-backed `data/
 1. Enter a **display name** (stored in the browser for convenience).
 2. **Upload** a `.xlsx` (or use the seeded sample). Sheets appear as tabs; the grid is read-only.
 3. Click a **cell** or row number to select. Post a **comment** (cell or entire row) and pick a category: **`@min`** (minor), **`@maj`** (major), or **`@cmt`** (comment). Everyone connected sees category + text over WebSockets.
-4. Add a **suggestion** for the selected row — it lands in the trailing **Suggestions** column with your name, and updates live for all clients.
-5. Workbook bytes, comments, and suggestions persist under `data/` on the server so all reviewers share one document.
-6. **Download** exports the current grid (including the suggestions column).
-7. **Export review** downloads comments with suggestions nested under each comment (same sheet + row), as JSON or Excel.
+4. Tick **This line is OK** for the selected row — each reviewer has their own tick; several people can OK the same line. Coloured ✓ marks show on the row number.
+5. Add a **suggestion** for the selected row — it lands in the trailing **Suggestions** column with your name, and updates live for all clients.
+6. Workbook bytes, comments, suggestions, and row OK marks persist under `data/` on the server so all reviewers share one document.
+7. **Download** exports the current grid (including the suggestions column).
+8. **Export review** downloads comments with suggestions nested under each comment (same sheet + row), plus a **Row OK** list (JSON field / Excel sheet), as JSON or Excel.
 
 ## Exporting comments & suggestions
 
@@ -122,9 +123,10 @@ Excel: one row per comment; if several suggestions share the row, extra rows rep
 | POST | `/api/clear-review` | Clear comments/suggestions (hosted: owner-only) |
 | POST | `/api/comments` | Add a cell/row comment (`category`: `min` / `maj` / `cmt`) |
 | POST | `/api/suggestions` | Add/replace a row suggestion for the author |
+| POST | `/api/oks` | Toggle this reviewer’s OK for a sheet row (`ok`: true/false) |
 | GET | `/api/download` | Download workbook with suggestions column (rate-limited) |
 | GET | `/api/export?format=json\|xlsx` | Export comments with nested suggestions (rate-limited) |
-| WS | `/ws` | Live document / comment / suggestion / presence |
+| WS | `/ws` | Live document / comment / suggestion / row OK / presence |
 
 ## Hosting modes
 
