@@ -1,0 +1,5 @@
+data/document.json
+data/workbook.xlsx
+data/*.tmp
+*.log
+.DS_Store

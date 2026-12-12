@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Peer Review</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="name-gate" class="gate" hidden>
+      <div class="gate-card">
+        <p class="brand">Peer Review</p>
+        <h1>Join this review</h1>
+        <p class="lede">
+          Enter the name that will appear on your comments and suggestions. No
+          login is required.
+        </p>
+        <form id="name-form">
+          <label for="display-name">Display name</label>
+          <input
+            id="display-name"
+            name="display-name"
+            type="text"
+            maxlength="80"
+            autocomplete="nickname"
+            required
+            placeholder="e.g. Alex Chen"
+          />
+          <button type="submit">Continue</button>
+        </form>
+      </div>
+    </div>
+
+    <div id="app" class="app" hidden>
+      <header class="topbar">
+        <div class="topbar-brand">
+          <span class="mark" aria-hidden="true"></span>
+          <div>
+            <strong>Peer Review</strong>
+            <span id="doc-title" class="doc-title">No document</span>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span id="presence" class="presence" title="Connected reviewers"></span>
+          <span id="conn-status" class="conn" data-state="connecting">Connecting…</span>
+          <label class="upload-btn">
+            Upload .xlsx
+            <input id="file-input" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
+          </label>
+          <a id="download-link" class="ghost-btn" href="/api/download" hidden>Download</a>
+          <button type="button" id="change-name" class="ghost-btn">Name</button>
+        </div>
+      </header>
+
+      <nav id="sheet-tabs" class="sheet-tabs" aria-label="Sheets"></nav>
+
+      <main class="workspace">
+        <section class="grid-pane">
+          <div id="grid-wrap" class="grid-wrap">
+            <p id="empty-state" class="empty">
+              Upload a multi-sheet <code>.xlsx</code> to begin the review.
+            </p>
+            <table id="sheet-grid" class="sheet-grid" hidden>
+              <thead></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </section>
+
+        <aside class="side-pane" aria-label="Review panel">
+          <div class="side-head">
+            <h2>Review</h2>
+            <p id="selection-label" class="muted">Select a cell or row</p>
+          </div>
+
+          <div class="side-block">
+            <h3>Comment</h3>
+            <textarea
+              id="comment-text"
+              rows="3"
+              maxlength="2000"
+              placeholder="Leave a review comment…"
+              disabled
+            ></textarea>
+            <div class="side-row">
+              <label class="check">
+                <input type="checkbox" id="comment-row-scope" disabled />
+                Entire row
+              </label>
+              <button type="button" id="comment-submit" disabled>Post comment</button>
+            </div>
+          </div>
+
+          <div class="side-block">
+            <h3>Suggestion</h3>
+            <p class="hint">
+              Writes into the <strong>Suggestions</strong> column for the selected
+              row, attributed to you.
+            </p>
+            <textarea
+              id="suggestion-text"
+              rows="3"
+              maxlength="2000"
+              placeholder="Proposed change for this row…"
+              disabled
+            ></textarea>
+            <button type="button" id="suggestion-submit" disabled>
+              Add suggestion
+            </button>
+          </div>
+
+          <div class="side-block comments-block">
+            <h3>Comments on selection</h3>
+            <ul id="comment-list" class="comment-list"></ul>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

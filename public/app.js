@@ -1,0 +1,502 @@
+'use strict';
+
+const STORAGE_KEY = 'peer-review-display-name';
+
+const state = {
+  name: localStorage.getItem(STORAGE_KEY) || '',
+  document: null,
+  activeSheet: null,
+  selection: null, // { row, col, scope: 'cell'|'row' }
+  ws: null,
+  reconnectTimer: null,
+};
+
+const el = {
+  gate: document.getElementById('name-gate'),
+  app: document.getElementById('app'),
+  nameForm: document.getElementById('name-form'),
+  displayName: document.getElementById('display-name'),
+  docTitle: document.getElementById('doc-title'),
+  presence: document.getElementById('presence'),
+  connStatus: document.getElementById('conn-status'),
+  fileInput: document.getElementById('file-input'),
+  downloadLink: document.getElementById('download-link'),
+  changeName: document.getElementById('change-name'),
+  sheetTabs: document.getElementById('sheet-tabs'),
+  emptyState: document.getElementById('empty-state'),
+  sheetGrid: document.getElementById('sheet-grid'),
+  selectionLabel: document.getElementById('selection-label'),
+  commentText: document.getElementById('comment-text'),
+  commentRowScope: document.getElementById('comment-row-scope'),
+  commentSubmit: document.getElementById('comment-submit'),
+  suggestionText: document.getElementById('suggestion-text'),
+  suggestionSubmit: document.getElementById('suggestion-submit'),
+  commentList: document.getElementById('comment-list'),
+};
+
+function showApp() {
+  el.gate.hidden = true;
+  el.app.hidden = false;
+  connectWs();
+  refreshDocument();
+}
+
+function showGate() {
+  el.app.hidden = true;
+  el.gate.hidden = false;
+  el.displayName.value = state.name;
+  el.displayName.focus();
+}
+
+function setConn(stateName, label) {
+  el.connStatus.dataset.state = stateName;
+  el.connStatus.textContent = label;
+}
+
+function connectWs() {
+  if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  state.ws = ws;
+  setConn('connecting', 'Connecting…');
+
+  ws.addEventListener('open', () => {
+    setConn('live', 'Live');
+    ws.send(JSON.stringify({ type: 'hello', name: state.name }));
+  });
+
+  ws.addEventListener('message', (event) => {
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (msg.type === 'document' && msg.document) {
+      applyDocument(msg.document);
+    } else if (msg.type === 'comment' && msg.comment) {
+      if (!state.document) return;
+      state.document.comments = [...(state.document.comments || []), msg.comment];
+      renderGrid();
+      renderComments();
+    } else if (msg.type === 'suggestion' && msg.document) {
+      applyDocument(msg.document);
+    } else if (msg.type === 'presence') {
+      const names = (msg.reviewers || []).filter(Boolean);
+      el.presence.textContent = names.length
+        ? `${names.length} online: ${names.join(', ')}`
+        : '';
+    }
+  });
+
+  ws.addEventListener('close', () => {
+    setConn('offline', 'Reconnecting…');
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = setTimeout(connectWs, 1500);
+  });
+
+  ws.addEventListener('error', () => {
+    ws.close();
+  });
+}
+
+async function refreshDocument() {
+  try {
+    const res = await fetch('/api/document', { cache: 'no-store' });
+    const doc = await res.json();
+    applyDocument(doc);
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+function applyDocument(doc) {
+  state.document = doc;
+  if (doc.hasDocument && doc.sheets?.length) {
+    if (!state.activeSheet || !doc.sheets.some((s) => s.name === state.activeSheet)) {
+      state.activeSheet = doc.sheets[0].name;
+    }
+  } else {
+    state.activeSheet = null;
+    state.selection = null;
+  }
+  el.docTitle.textContent = doc.hasDocument
+    ? doc.filename || 'Workbook'
+    : 'No document';
+  el.downloadLink.hidden = !doc.hasDocument;
+  renderTabs();
+  renderGrid();
+  updateSidePanel();
+}
+
+function currentSheet() {
+  if (!state.document?.sheets) return null;
+  return state.document.sheets.find((s) => s.name === state.activeSheet) || null;
+}
+
+function renderTabs() {
+  el.sheetTabs.innerHTML = '';
+  const sheets = state.document?.sheets || [];
+  for (const sheet of sheets) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'sheet-tab';
+    btn.textContent = sheet.name;
+    btn.setAttribute('aria-selected', String(sheet.name === state.activeSheet));
+    btn.addEventListener('click', () => {
+      state.activeSheet = sheet.name;
+      state.selection = null;
+      renderTabs();
+      renderGrid();
+      updateSidePanel();
+    });
+    el.sheetTabs.appendChild(btn);
+  }
+}
+
+function commentsForCell(sheetName, row, col) {
+  const comments = state.document?.comments || [];
+  return comments.filter(
+    (c) =>
+      c.sheet === sheetName &&
+      c.row === row &&
+      ((c.scope === 'row' && col === null) ||
+        (c.scope === 'cell' && c.col === col) ||
+        (col !== null && c.scope === 'row' && c.row === row) ||
+        (col !== null && c.scope === 'cell' && c.col === col))
+  );
+}
+
+function cellHasComment(sheetName, row, col) {
+  const comments = state.document?.comments || [];
+  return comments.some(
+    (c) =>
+      c.sheet === sheetName &&
+      c.row === row &&
+      (c.scope === 'row' || (c.scope === 'cell' && c.col === col))
+  );
+}
+
+function renderGrid() {
+  const sheet = currentSheet();
+  const thead = el.sheetGrid.querySelector('thead');
+  const tbody = el.sheetGrid.querySelector('tbody');
+  thead.innerHTML = '';
+  tbody.innerHTML = '';
+
+  if (!sheet) {
+    el.sheetGrid.hidden = true;
+    el.emptyState.hidden = false;
+    return;
+  }
+
+  el.emptyState.hidden = true;
+  el.sheetGrid.hidden = false;
+
+  const headRow = document.createElement('tr');
+  const corner = document.createElement('th');
+  corner.className = 'row-head';
+  corner.textContent = '#';
+  headRow.appendChild(corner);
+
+  sheet.headers.forEach((header, colIdx) => {
+    const th = document.createElement('th');
+    th.textContent = header || `Column ${colIdx + 1}`;
+    if (colIdx === sheet.suggestionColIndex) th.classList.add('suggest-col');
+    headRow.appendChild(th);
+  });
+  thead.appendChild(headRow);
+
+  for (const row of sheet.rows) {
+    const tr = document.createElement('tr');
+    if (state.selection && state.selection.row === row.rowIndex) {
+      tr.classList.add('selected');
+    }
+
+    const rh = document.createElement('td');
+    rh.className = 'row-head';
+    rh.textContent = String(row.rowIndex);
+    rh.title = 'Select entire row';
+    rh.addEventListener('click', (e) => {
+      e.stopPropagation();
+      selectRow(row.rowIndex);
+    });
+    tr.appendChild(rh);
+
+    row.cells.forEach((value, colIdx) => {
+      const td = document.createElement('td');
+      td.textContent = value;
+      if (colIdx === sheet.suggestionColIndex) td.classList.add('suggest-col');
+      if (cellHasComment(sheet.name, row.rowIndex, colIdx)) {
+        td.classList.add('has-comment');
+      }
+      if (
+        state.selection &&
+        state.selection.scope === 'cell' &&
+        state.selection.row === row.rowIndex &&
+        state.selection.col === colIdx
+      ) {
+        td.classList.add('selected-cell');
+      }
+      td.addEventListener('click', () => selectCell(row.rowIndex, colIdx));
+      tr.appendChild(td);
+    });
+
+    tbody.appendChild(tr);
+  }
+}
+
+function selectCell(row, col) {
+  state.selection = { row, col, scope: 'cell' };
+  el.commentRowScope.checked = false;
+  renderGrid();
+  updateSidePanel();
+}
+
+function selectRow(row) {
+  state.selection = { row, col: null, scope: 'row' };
+  el.commentRowScope.checked = true;
+  renderGrid();
+  updateSidePanel();
+}
+
+function colLetter(index) {
+  let n = index;
+  let s = '';
+  while (n >= 0) {
+    s = String.fromCharCode(65 + (n % 26)) + s;
+    n = Math.floor(n / 26) - 1;
+  }
+  return s;
+}
+
+function updateSidePanel() {
+  const sheet = currentSheet();
+  const sel = state.selection;
+  const enabled = Boolean(sheet && sel);
+
+  el.commentText.disabled = !enabled;
+  el.commentRowScope.disabled = !enabled;
+  el.commentSubmit.disabled = !enabled;
+  el.suggestionText.disabled = !enabled;
+  el.suggestionSubmit.disabled = !enabled;
+
+  if (!enabled) {
+    el.selectionLabel.textContent = 'Select a cell or row';
+    renderComments();
+    return;
+  }
+
+  if (sel.scope === 'row' || el.commentRowScope.checked) {
+    el.selectionLabel.textContent = `Row ${sel.row} on “${sheet.name}”`;
+  } else {
+    el.selectionLabel.textContent = `Cell ${colLetter(sel.col)}${sel.row} on “${sheet.name}”`;
+  }
+  renderComments();
+}
+
+function renderComments() {
+  el.commentList.innerHTML = '';
+  const sheet = currentSheet();
+  const sel = state.selection;
+  if (!sheet || !sel) {
+    const li = document.createElement('li');
+    li.className = 'empty-note';
+    li.textContent = 'No selection.';
+    el.commentList.appendChild(li);
+    return;
+  }
+
+  const scopeIsRow = el.commentRowScope.checked || sel.scope === 'row';
+  const comments = (state.document.comments || []).filter((c) => {
+    if (c.sheet !== sheet.name || c.row !== sel.row) return false;
+    if (scopeIsRow) return true;
+    return c.scope === 'cell' && c.col === sel.col;
+  });
+
+  if (!comments.length) {
+    const li = document.createElement('li');
+    li.className = 'empty-note';
+    li.textContent = 'No comments yet for this selection.';
+    el.commentList.appendChild(li);
+    return;
+  }
+
+  comments
+    .slice()
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
+    .forEach((c) => {
+      const li = document.createElement('li');
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      const who = document.createElement('span');
+      who.textContent = c.author;
+      const when = document.createElement('span');
+      when.textContent =
+        c.scope === 'row'
+          ? `row · ${formatTime(c.createdAt)}`
+          : `${colLetter(c.col)}${c.row} · ${formatTime(c.createdAt)}`;
+      meta.append(who, when);
+      const body = document.createElement('div');
+      body.className = 'body';
+      body.textContent = c.text;
+      li.append(meta, body);
+      el.commentList.appendChild(li);
+    });
+}
+
+function formatTime(iso) {
+  try {
+    return new Date(iso).toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+el.nameForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const name = el.displayName.value.trim();
+  if (!name) return;
+  state.name = name;
+  localStorage.setItem(STORAGE_KEY, name);
+  showApp();
+});
+
+el.changeName.addEventListener('click', () => {
+  if (state.ws) {
+    try {
+      state.ws.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  showGate();
+});
+
+el.commentRowScope.addEventListener('change', () => {
+  if (!state.selection) return;
+  if (el.commentRowScope.checked) {
+    state.selection = { ...state.selection, scope: 'row', col: null };
+  } else if (state.selection.col == null) {
+    state.selection = { ...state.selection, scope: 'cell', col: 0 };
+  } else {
+    state.selection = { ...state.selection, scope: 'cell' };
+  }
+  renderGrid();
+  updateSidePanel();
+});
+
+el.commentSubmit.addEventListener('click', async () => {
+  const sheet = currentSheet();
+  const sel = state.selection;
+  const text = el.commentText.value.trim();
+  if (!sheet || !sel || !text) return;
+
+  const scope = el.commentRowScope.checked ? 'row' : 'cell';
+  const payload = {
+    author: state.name,
+    sheet: sheet.name,
+    scope,
+    row: sel.row,
+    col: scope === 'cell' ? sel.col : null,
+    text,
+  };
+
+  el.commentSubmit.disabled = true;
+  try {
+    const res = await fetch('/api/comments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      alert(err.error || 'Could not post comment');
+      return;
+    }
+    el.commentText.value = '';
+    // Live path also updates via websocket; still apply locally for snappy UI.
+    const comment = await res.json();
+    state.document.comments = [...(state.document.comments || []), comment];
+    // Deduplicate by id if ws already delivered.
+    const seen = new Set();
+    state.document.comments = state.document.comments.filter((c) => {
+      if (seen.has(c.id)) return false;
+      seen.add(c.id);
+      return true;
+    });
+    renderGrid();
+    renderComments();
+  } finally {
+    updateSidePanel();
+  }
+});
+
+el.suggestionSubmit.addEventListener('click', async () => {
+  const sheet = currentSheet();
+  const sel = state.selection;
+  const text = el.suggestionText.value.trim();
+  if (!sheet || !sel || !text) return;
+
+  el.suggestionSubmit.disabled = true;
+  try {
+    const res = await fetch('/api/suggestions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        author: state.name,
+        sheet: sheet.name,
+        row: sel.row,
+        text,
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      alert(err.error || 'Could not add suggestion');
+      return;
+    }
+    const body = await res.json();
+    if (body.document) applyDocument(body.document);
+    el.suggestionText.value = '';
+  } finally {
+    updateSidePanel();
+  }
+});
+
+el.fileInput.addEventListener('change', async () => {
+  const file = el.fileInput.files && el.fileInput.files[0];
+  el.fileInput.value = '';
+  if (!file) return;
+  if (!/\.xlsx$/i.test(file.name)) {
+    alert('Please upload an .xlsx file.');
+    return;
+  }
+  const form = new FormData();
+  form.append('file', file, file.name);
+  try {
+    const res = await fetch('/api/upload', { method: 'POST', body: form });
+    const doc = await res.json();
+    if (!res.ok) {
+      alert(doc.error || 'Upload failed');
+      return;
+    }
+    state.selection = null;
+    applyDocument(doc);
+  } catch (err) {
+    alert('Upload failed: ' + err.message);
+  }
+});
+
+// Boot
+if (state.name) {
+  showApp();
+} else {
+  showGate();
+}
