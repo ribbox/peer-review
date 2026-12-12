@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { normalizeCategory, categoryTag } = require('./export');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const META_PATH = path.join(DATA_DIR, 'document.json');
@@ -23,6 +24,15 @@ function defaultMeta() {
   };
 }
 
+function normalizeComment(comment) {
+  const category = normalizeCategory(comment.category) || 'cmt';
+  return {
+    ...comment,
+    category,
+    categoryTag: comment.categoryTag || categoryTag(category),
+  };
+}
+
 function loadMeta() {
   ensureDataDir();
   if (!fs.existsSync(META_PATH)) {
@@ -34,7 +44,9 @@ function loadMeta() {
     return {
       ...defaultMeta(),
       ...parsed,
-      comments: Array.isArray(parsed.comments) ? parsed.comments : [],
+      comments: Array.isArray(parsed.comments)
+        ? parsed.comments.map(normalizeComment)
+        : [],
       suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : [],
       sheets: Array.isArray(parsed.sheets) ? parsed.sheets : [],
     };

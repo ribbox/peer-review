@@ -11,6 +11,12 @@ const {
   applySuggestionsToSheets,
   sheetsToBuffer,
 } = require('./workbook');
+const {
+  normalizeCategory,
+  categoryTag,
+  buildExportDocument,
+  buildExportXlsx,
+} = require('./export');
 
 const PORT = Number(process.env.PORT) || 3847;
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -223,6 +229,40 @@ async function handleApi(req, res, pathname) {
     return;
   }
 
+  if (req.method === 'GET' && pathname === '/api/export') {
+    const meta = store.loadMeta();
+    const exportDoc = buildExportDocument(meta);
+    const format = String(
+      new URL(req.url || '/', 'http://localhost').searchParams.get('format') ||
+        'json'
+    ).toLowerCase();
+
+    if (format === 'xlsx' || format === 'excel') {
+      const buffer = await buildExportXlsx(exportDoc);
+      const base = (meta.filename || 'peer-review')
+        .replace(/\.xlsx$/i, '')
+        .replace(/[^\w.\-]+/g, '_');
+      res.writeHead(200, {
+        'Content-Type': MIME['.xlsx'],
+        'Content-Disposition': `attachment; filename="${base}-comments.xlsx"`,
+        'Content-Length': buffer.length,
+        'Cache-Control': 'no-store',
+      });
+      res.end(buffer);
+      return;
+    }
+
+    if (format === 'json' || format === '') {
+      sendJson(res, 200, exportDoc);
+      return;
+    }
+
+    sendJson(res, 400, {
+      error: 'Unsupported format. Use format=json or format=xlsx',
+    });
+    return;
+  }
+
   if (req.method === 'POST' && pathname === '/api/upload') {
     try {
       const raw = await readBody(req, MAX_UPLOAD_BYTES);
@@ -261,10 +301,17 @@ async function handleApi(req, res, pathname) {
       const row = Number(body.row);
       const col =
         body.col === undefined || body.col === null ? null : Number(body.col);
+      const category = normalizeCategory(body.category);
 
       if (!author || !sheet || !text || !Number.isFinite(row) || row < 1) {
         sendJson(res, 400, {
           error: 'author, sheet, text, and row are required',
+        });
+        return;
+      }
+      if (!category) {
+        sendJson(res, 400, {
+          error: 'category must be @min, @maj, or @cmt (min / maj / cmt)',
         });
         return;
       }
@@ -283,6 +330,8 @@ async function handleApi(req, res, pathname) {
         scope,
         row,
         col: scope === 'cell' ? col : null,
+        category,
+        categoryTag: categoryTag(category),
         text,
         createdAt: new Date().toISOString(),
       };

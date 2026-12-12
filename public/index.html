@@ -49,6 +49,15 @@
             <input id="file-input" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
           </label>
           <a id="download-link" class="ghost-btn" href="/api/download" hidden>Download</a>
+          <div id="export-menu" class="export-menu" hidden>
+            <button type="button" id="export-toggle" class="ghost-btn" aria-haspopup="true" aria-expanded="false">
+              Export review
+            </button>
+            <div id="export-dropdown" class="export-dropdown" hidden>
+              <a href="/api/export?format=json" download="peer-review-comments.json">JSON (nested)</a>
+              <a href="/api/export?format=xlsx" download="peer-review-comments.xlsx">Excel (.xlsx)</a>
+            </div>
+          </div>
           <button type="button" id="change-name" class="ghost-btn">Name</button>
         </div>
       </header>
@@ -76,6 +85,24 @@
 
           <div class="side-block">
             <h3>Comment</h3>
+            <fieldset id="comment-category" class="category-fieldset" disabled>
+              <legend>Category</legend>
+              <label class="category-option">
+                <input type="radio" name="comment-category" value="min" />
+                <span class="cat-badge cat-min" title="Minor">@min</span>
+                <span class="cat-desc">Minor</span>
+              </label>
+              <label class="category-option">
+                <input type="radio" name="comment-category" value="maj" />
+                <span class="cat-badge cat-maj" title="Major">@maj</span>
+                <span class="cat-desc">Major</span>
+              </label>
+              <label class="category-option">
+                <input type="radio" name="comment-category" value="cmt" checked />
+                <span class="cat-badge cat-cmt" title="Comment">@cmt</span>
+                <span class="cat-desc">Comment</span>
+              </label>
+            </fieldset>
             <textarea
               id="comment-text"
               rows="3"
