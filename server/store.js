@@ -17,9 +17,12 @@ function defaultMeta() {
   return {
     filename: null,
     uploadedAt: null,
+    uploaderSub: null,
     sheets: [],
     comments: [],
     suggestions: [],
+    /** @type {Record<string, string>} viewer sub → claimed display name */
+    reviewers: {},
   };
 }
 
@@ -37,6 +40,12 @@ function loadMeta() {
       comments: Array.isArray(parsed.comments) ? parsed.comments : [],
       suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : [],
       sheets: Array.isArray(parsed.sheets) ? parsed.sheets : [],
+      reviewers:
+        parsed.reviewers && typeof parsed.reviewers === 'object'
+          ? parsed.reviewers
+          : {},
+      uploaderSub:
+        typeof parsed.uploaderSub === 'string' ? parsed.uploaderSub : null,
     };
   } catch {
     return defaultMeta();
@@ -54,13 +63,16 @@ function hasWorkbook() {
   return fs.existsSync(WORKBOOK_PATH);
 }
 
-function saveWorkbookBuffer(buffer, filename, sheets) {
+function saveWorkbookBuffer(buffer, filename, sheets, uploaderSub) {
   ensureDataDir();
   fs.writeFileSync(WORKBOOK_PATH, buffer);
   const meta = loadMeta();
   meta.filename = filename;
   meta.uploadedAt = new Date().toISOString();
   meta.sheets = sheets;
+  if (uploaderSub) {
+    meta.uploaderSub = uploaderSub;
+  }
   // Keep existing comments/suggestions only if sheet names still match; otherwise reset.
   const sheetNames = new Set(sheets.map((s) => s.name));
   meta.comments = meta.comments.filter((c) => sheetNames.has(c.sheet));
@@ -83,18 +95,52 @@ function addComment(comment) {
 
 function addSuggestion(suggestion) {
   const meta = loadMeta();
-  // One suggestion per sheet+row from a given author replaces prior.
+  // One suggestion per sheet+row from a given reviewer replaces prior.
   meta.suggestions = meta.suggestions.filter(
     (s) =>
       !(
         s.sheet === suggestion.sheet &&
         s.row === suggestion.row &&
-        s.author === suggestion.author
+        (suggestion.authorSub
+          ? s.authorSub === suggestion.authorSub
+          : s.author === suggestion.author)
       )
   );
   meta.suggestions.push(suggestion);
   saveMeta(meta);
   return suggestion;
+}
+
+/**
+ * Bind a display name to a verified viewer sub.
+ * Names are unique across reviewers (case-insensitive).
+ */
+function claimReviewerName(sub, name) {
+  const cleaned = String(name || '').trim().slice(0, 80);
+  if (!sub || !cleaned) {
+    const err = new Error('name is required');
+    err.status = 400;
+    throw err;
+  }
+  const meta = loadMeta();
+  const lower = cleaned.toLowerCase();
+  for (const [otherSub, otherName] of Object.entries(meta.reviewers)) {
+    if (otherSub === sub) continue;
+    if (String(otherName).toLowerCase() === lower) {
+      const err = new Error('That display name is already in use');
+      err.status = 409;
+      throw err;
+    }
+  }
+  meta.reviewers[sub] = cleaned;
+  saveMeta(meta);
+  return cleaned;
+}
+
+function getReviewerName(sub) {
+  if (!sub) return null;
+  const meta = loadMeta();
+  return meta.reviewers[sub] || null;
 }
 
 function workbookPath() {
@@ -110,5 +156,7 @@ module.exports = {
   readWorkbookBuffer,
   addComment,
   addSuggestion,
+  claimReviewerName,
+  getReviewerName,
   workbookPath,
 };

@@ -360,13 +360,34 @@ function formatTime(iso) {
   }
 }
 
-el.nameForm.addEventListener('submit', (e) => {
+async function claimDisplayName(name) {
+  const res = await fetch('/api/reviewer', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || 'Could not claim display name');
+  }
+  return body.name || name;
+}
+
+el.nameForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   const name = el.displayName.value.trim();
   if (!name) return;
-  state.name = name;
-  localStorage.setItem(STORAGE_KEY, name);
-  showApp();
+  el.nameForm.querySelector('button[type="submit"]')?.setAttribute('disabled', 'disabled');
+  try {
+    const claimed = await claimDisplayName(name);
+    state.name = claimed;
+    localStorage.setItem(STORAGE_KEY, claimed);
+    showApp();
+  } catch (err) {
+    alert(err.message || 'Could not claim display name');
+  } finally {
+    el.nameForm.querySelector('button[type="submit"]')?.removeAttribute('disabled');
+  }
 });
 
 el.changeName.addEventListener('click', () => {
@@ -401,7 +422,6 @@ el.commentSubmit.addEventListener('click', async () => {
 
   const scope = el.commentRowScope.checked ? 'row' : 'cell';
   const payload = {
-    author: state.name,
     sheet: sheet.name,
     scope,
     row: sel.row,
@@ -451,7 +471,6 @@ el.suggestionSubmit.addEventListener('click', async () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        author: state.name,
         sheet: sheet.name,
         row: sel.row,
         text,
@@ -494,9 +513,24 @@ el.fileInput.addEventListener('change', async () => {
   }
 });
 
-// Boot
-if (state.name) {
-  showApp();
-} else {
-  showGate();
-}
+// Boot — re-claim a stored name when possible so comments bind to this viewer.
+(async function boot() {
+  if (!state.name) {
+    showGate();
+    return;
+  }
+  try {
+    const me = await fetch('/api/me', { cache: 'no-store' }).then((r) => r.json());
+    if (me.claimedName) {
+      state.name = me.claimedName;
+      localStorage.setItem(STORAGE_KEY, me.claimedName);
+      showApp();
+      return;
+    }
+    await claimDisplayName(state.name);
+    showApp();
+  } catch (err) {
+    console.error(err);
+    showGate();
+  }
+})();

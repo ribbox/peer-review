@@ -1,43 +1,132 @@
 'use strict';
 
 const ExcelJS = require('exceljs');
+const JSZip = require('jszip');
 
 const SUGGESTIONS_HEADER = 'Suggestions';
+
+/** Hard caps so a crafted .xlsx cannot exhaust memory while parsing. */
+const MAX_UNCOMPRESSED_BYTES = 40 * 1024 * 1024;
+const MAX_SHEETS = 40;
+const MAX_ROWS_PER_SHEET = 5_000;
+const MAX_COLS_PER_SHEET = 128;
+const MAX_TOTAL_CELLS = 250_000;
+
+/**
+ * Reject zip bombs / oversized workbook packages before ExcelJS expands them.
+ */
+async function assertSafeXlsxBuffer(buffer) {
+  let zip;
+  try {
+    zip = await JSZip.loadAsync(buffer, { checkCRC32: false });
+  } catch {
+    const err = new Error('Invalid or corrupted .xlsx file');
+    err.status = 400;
+    throw err;
+  }
+
+  let total = 0;
+  const names = Object.keys(zip.files);
+  for (const name of names) {
+    const entry = zip.files[name];
+    if (entry.dir) continue;
+    // Prefer declared uncompressed size when present; otherwise inflate with a cap.
+    const declared =
+      entry._data && typeof entry._data.uncompressedSize === 'number'
+        ? entry._data.uncompressedSize
+        : null;
+    if (declared != null) {
+      total += declared;
+    } else {
+      const data = await entry.async('uint8array');
+      total += data.byteLength;
+    }
+    if (total > MAX_UNCOMPRESSED_BYTES) {
+      const err = new Error('Workbook is too large to process');
+      err.status = 413;
+      throw err;
+    }
+  }
+}
 
 /**
  * Parse an .xlsx buffer into a UI-friendly document model.
  * Ensures each sheet has a trailing "Suggestions" column.
  */
 async function parseWorkbook(buffer) {
+  await assertSafeXlsxBuffer(buffer);
+
   const wb = new ExcelJS.Workbook();
-  // exceljs accepts Buffer / Uint8Array
   await wb.xlsx.load(buffer);
 
+  const sheetCount = wb.worksheets.length;
+  if (sheetCount > MAX_SHEETS) {
+    const err = new Error(`Too many sheets (max ${MAX_SHEETS})`);
+    err.status = 413;
+    throw err;
+  }
+
   const sheets = [];
-  wb.eachSheet((worksheet) => {
+  let totalCells = 0;
+
+  for (const worksheet of wb.worksheets) {
     const name = worksheet.name;
     const grid = [];
+    const rowCount = worksheet.rowCount || 0;
+    if (rowCount > MAX_ROWS_PER_SHEET) {
+      const err = new Error(
+        `Sheet “${name}” has too many rows (max ${MAX_ROWS_PER_SHEET})`
+      );
+      err.status = 413;
+      throw err;
+    }
 
+    let rowLimitError = null;
     worksheet.eachRow({ includeEmpty: true }, (row, rowNumber) => {
+      if (rowLimitError) return;
+      if (rowNumber > MAX_ROWS_PER_SHEET) {
+        rowLimitError = Object.assign(
+          new Error(
+            `Sheet “${name}” has too many rows (max ${MAX_ROWS_PER_SHEET})`
+          ),
+          { status: 413 }
+        );
+        return;
+      }
       const values = row.values; // 1-indexed array
       const cells = [];
       const last = Math.max(row.cellCount, (values && values.length - 1) || 0);
+      if (last > MAX_COLS_PER_SHEET) {
+        rowLimitError = Object.assign(
+          new Error(
+            `Sheet “${name}” has too many columns (max ${MAX_COLS_PER_SHEET})`
+          ),
+          { status: 413 }
+        );
+        return;
+      }
       for (let c = 1; c <= last; c++) {
         cells.push(cellToString(row.getCell(c).value));
       }
-      // Ensure contiguous rows (ExcelJS skips fully empty rows in eachRow by default
-      // unless includeEmpty — still pad gaps).
       while (grid.length < rowNumber - 1) {
         grid.push([]);
       }
       grid[rowNumber - 1] = cells;
     });
+    if (rowLimitError) throw rowLimitError;
 
     let maxCols = 0;
     for (const row of grid) {
       if (row.length > maxCols) maxCols = row.length;
     }
     if (maxCols === 0) maxCols = 1;
+    if (maxCols > MAX_COLS_PER_SHEET) {
+      const err = new Error(
+        `Sheet “${name}” has too many columns (max ${MAX_COLS_PER_SHEET})`
+      );
+      err.status = 413;
+      throw err;
+    }
 
     for (const row of grid) {
       while (row.length < maxCols) row.push('');
@@ -45,6 +134,13 @@ async function parseWorkbook(buffer) {
 
     if (grid.length === 0) {
       grid.push(Array(maxCols).fill(''));
+    }
+
+    totalCells += grid.length * maxCols;
+    if (totalCells > MAX_TOTAL_CELLS) {
+      const err = new Error('Workbook has too many cells to process');
+      err.status = 413;
+      throw err;
     }
 
     ensureSuggestionsColumn(grid);
@@ -59,7 +155,7 @@ async function parseWorkbook(buffer) {
       })),
       suggestionColIndex: grid[0].length - 1,
     });
-  });
+  }
 
   return { sheets };
 }
@@ -150,6 +246,11 @@ async function sheetsToBuffer(sheets) {
 
 module.exports = {
   SUGGESTIONS_HEADER,
+  MAX_UNCOMPRESSED_BYTES,
+  MAX_SHEETS,
+  MAX_ROWS_PER_SHEET,
+  MAX_COLS_PER_SHEET,
+  MAX_TOTAL_CELLS,
   parseWorkbook,
   applySuggestionsToSheets,
   sheetsToBuffer,

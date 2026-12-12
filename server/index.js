@@ -28,11 +28,40 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-/** @type {Map<import('ws').WebSocket, { name?: string }>} */
+/** @type {Map<import('ws').WebSocket, { name?: string, sub?: string }>} */
 const clients = new Map();
 
 let cachedDoc = null;
 let loadPromise = null;
+/** @type {null | typeof import('../cursor/identity.js')} */
+let identityMod = null;
+
+async function identityApi() {
+  if (!identityMod) {
+    identityMod = await import('../cursor/identity.js');
+  }
+  return identityMod;
+}
+
+/**
+ * Require a verified signed-in viewer (person). Writes 401/403 and returns null on failure.
+ */
+async function requirePerson(req, res) {
+  const { getIdentity } = await identityApi();
+  const identity = await getIdentity(req);
+  if (!identity.verified) {
+    sendJson(res, 401, {
+      error: 'Sign-in required',
+      reason: identity.reason,
+    });
+    return null;
+  }
+  if (identity.kind === 'key') {
+    sendJson(res, 403, { error: 'Person sign-in required for this action' });
+    return null;
+  }
+  return identity;
+}
 
 async function loadDocument(force) {
   if (cachedDoc && !force) return cachedDoc;
@@ -96,7 +125,7 @@ function sendJson(res, status, body) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(data),
-    'Cache-Control': 'no-store',
+    'Cache-Control': 'private, no-store',
   });
   res.end(data);
 }
@@ -200,7 +229,55 @@ function newId() {
   return crypto.randomBytes(8).toString('hex');
 }
 
+/** Parse pathname without trusting the Host header (malformed Host must not crash). */
+function pathnameOf(req) {
+  try {
+    return new URL(req.url || '/', 'http://127.0.0.1').pathname;
+  } catch {
+    const raw = String(req.url || '/');
+    const noHash = raw.split('#')[0];
+    const pathOnly = noHash.split('?')[0] || '/';
+    return pathOnly.startsWith('/') ? pathOnly : '/' + pathOnly;
+  }
+}
+
 async function handleApi(req, res, pathname) {
+  if (req.method === 'GET' && pathname === '/api/me') {
+    const { getIdentity } = await identityApi();
+    const identity = await getIdentity(req);
+    if (!identity.verified || identity.kind === 'key') {
+      sendJson(res, 200, {
+        verified: false,
+        name: null,
+        claimedName: null,
+      });
+      return;
+    }
+    sendJson(res, 200, {
+      verified: true,
+      name: identity.name || '',
+      claimedName: store.getReviewerName(identity.sub),
+      simulated: Boolean(identity.simulated),
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/reviewer') {
+    const identity = await requirePerson(req, res);
+    if (!identity) return;
+    try {
+      const raw = await readBody(req, 8 * 1024);
+      const body = JSON.parse(raw.toString('utf8'));
+      const name = store.claimReviewerName(identity.sub, body.name);
+      sendJson(res, 200, { name, sub: identity.sub });
+    } catch (err) {
+      sendJson(res, err.status || 400, {
+        error: err.message || 'Could not claim name',
+      });
+    }
+    return;
+  }
+
   if (req.method === 'GET' && pathname === '/api/document') {
     sendJson(res, 200, await loadDocument());
     return;
@@ -218,13 +295,29 @@ async function handleApi(req, res, pathname) {
       'Content-Type': MIME['.xlsx'],
       'Content-Disposition': `attachment; filename="${name}"`,
       'Content-Length': buffer.length,
+      'Cache-Control': 'private, no-store',
     });
     res.end(buffer);
     return;
   }
 
   if (req.method === 'POST' && pathname === '/api/upload') {
+    const identity = await requirePerson(req, res);
+    if (!identity) return;
     try {
+      const meta = store.loadMeta();
+      if (
+        store.hasWorkbook() &&
+        meta.uploaderSub &&
+        meta.uploaderSub !== identity.sub
+      ) {
+        sendJson(res, 403, {
+          error:
+            'Only the person who uploaded the current workbook can replace it',
+        });
+        return;
+      }
+
       const raw = await readBody(req, MAX_UPLOAD_BYTES);
       const { filename, buffer } = parseMultipart(
         raw,
@@ -238,7 +331,8 @@ async function handleApi(req, res, pathname) {
       store.saveWorkbookBuffer(
         buffer,
         filename,
-        parsed.sheets.map((s) => ({ name: s.name }))
+        parsed.sheets.map((s) => ({ name: s.name })),
+        identity.sub
       );
       const doc = await loadDocument(true);
       broadcast({ type: 'document', document: doc });
@@ -251,20 +345,29 @@ async function handleApi(req, res, pathname) {
   }
 
   if (req.method === 'POST' && pathname === '/api/comments') {
+    const identity = await requirePerson(req, res);
+    if (!identity) return;
     try {
+      const author = store.getReviewerName(identity.sub);
+      if (!author) {
+        sendJson(res, 400, {
+          error: 'Claim a display name before commenting',
+        });
+        return;
+      }
+
       const raw = await readBody(req, 64 * 1024);
       const body = JSON.parse(raw.toString('utf8'));
-      const author = String(body.author || '').trim();
       const sheet = String(body.sheet || '').trim();
-      const text = String(body.text || '').trim();
+      const text = String(body.text || '').trim().slice(0, 4000);
       const scope = body.scope === 'row' ? 'row' : 'cell';
       const row = Number(body.row);
       const col =
         body.col === undefined || body.col === null ? null : Number(body.col);
 
-      if (!author || !sheet || !text || !Number.isFinite(row) || row < 1) {
+      if (!sheet || !text || !Number.isFinite(row) || row < 1) {
         sendJson(res, 400, {
-          error: 'author, sheet, text, and row are required',
+          error: 'sheet, text, and row are required',
         });
         return;
       }
@@ -279,6 +382,7 @@ async function handleApi(req, res, pathname) {
       const comment = {
         id: newId(),
         author,
+        authorSub: identity.sub,
         sheet,
         scope,
         row,
@@ -297,17 +401,26 @@ async function handleApi(req, res, pathname) {
   }
 
   if (req.method === 'POST' && pathname === '/api/suggestions') {
+    const identity = await requirePerson(req, res);
+    if (!identity) return;
     try {
+      const author = store.getReviewerName(identity.sub);
+      if (!author) {
+        sendJson(res, 400, {
+          error: 'Claim a display name before suggesting',
+        });
+        return;
+      }
+
       const raw = await readBody(req, 64 * 1024);
       const body = JSON.parse(raw.toString('utf8'));
-      const author = String(body.author || '').trim();
       const sheet = String(body.sheet || '').trim();
-      const text = String(body.text || '').trim();
+      const text = String(body.text || '').trim().slice(0, 4000);
       const row = Number(body.row);
 
-      if (!author || !sheet || !text || !Number.isFinite(row) || row < 1) {
+      if (!sheet || !text || !Number.isFinite(row) || row < 1) {
         sendJson(res, 400, {
-          error: 'author, sheet, text, and row are required',
+          error: 'sheet, text, and row are required',
         });
         return;
       }
@@ -315,6 +428,7 @@ async function handleApi(req, res, pathname) {
       const suggestion = {
         id: newId(),
         author,
+        authorSub: identity.sub,
         sheet,
         row,
         text,
@@ -334,13 +448,13 @@ async function handleApi(req, res, pathname) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   try {
-    if (url.pathname.startsWith('/api/')) {
-      await handleApi(req, res, url.pathname);
+    const pathname = pathnameOf(req);
+    if (pathname.startsWith('/api/')) {
+      await handleApi(req, res, pathname);
       return;
     }
-    serveStatic(req, res, url.pathname);
+    serveStatic(req, res, pathname);
   } catch (err) {
     console.error(err);
     if (!res.headersSent) {
@@ -396,7 +510,8 @@ async function maybeSeedSample() {
   store.saveWorkbookBuffer(
     buffer,
     'sample-review.xlsx',
-    parsed.sheets.map((s) => ({ name: s.name }))
+    parsed.sheets.map((s) => ({ name: s.name })),
+    null
   );
   console.log('Seeded sample workbook from sample/sample-review.xlsx');
 }
