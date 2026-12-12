@@ -106,6 +106,12 @@ async function identityApi() {
 }
 
 /**
+ * Sentinel owner for public hosted one-shot uploads (no person JWT).
+ * Never matches a real Cursor `sub`, so the workbook cannot be replaced later.
+ */
+const PUBLIC_LOCK_OWNER = 'public:locked';
+
+/**
  * Identity mode when a verified person JWT is present (private/team apps).
  * Open mode for self-host and for public hosted apps (no person header).
  */
@@ -215,6 +221,9 @@ async function loadDocument(force) {
 async function ensureSeeded() {
   if (seeded) return;
   seeded = true;
+  // Hosted: never seed an unowned workbook (that would let any signed-in
+  // person replace it and wipe reviews). Empty state until someone uploads.
+  if (isCursorHosted()) return;
   if (await store.hasWorkbook()) return;
   try {
     const dataPath = path.join(__dirname, '..', 'sample', 'sample-data.json');
@@ -403,18 +412,41 @@ async function handleUpload(request) {
       UPLOAD_RATE_MAX,
       'Too many uploads; try again shortly'
     );
-    if (access.mode === 'identity') {
-      const meta = await store.loadMeta();
-      if (
-        (await store.hasWorkbook()) &&
-        meta.uploaderSub &&
-        meta.uploaderSub !== access.identity.sub
-      ) {
-        return json(403, {
-          error:
-            'Only the person who uploaded the current workbook can replace it. The owner can POST /api/release-upload to hand it off.',
-        });
+
+    const has = await store.hasWorkbook();
+    const meta = await store.loadMeta();
+    let nextOwner = null;
+
+    if (isCursorHosted()) {
+      if (access.mode === 'identity') {
+        // Private/team: only the recorded owner may replace. Unowned existing
+        // workbooks cannot be claimed (closes the seed / release hole).
+        if (has) {
+          if (
+            !meta.uploaderSub ||
+            meta.uploaderSub === PUBLIC_LOCK_OWNER ||
+            meta.uploaderSub !== access.identity.sub
+          ) {
+            return json(403, {
+              error:
+                'Only the person who uploaded this workbook can replace it',
+            });
+          }
+        }
+        nextOwner = access.identity.sub;
+      } else {
+        // Public hosted (no person JWT): one-shot upload when empty, then locked.
+        if (has) {
+          return json(403, {
+            error:
+              'A workbook is already uploaded and cannot be replaced on this host',
+          });
+        }
+        nextOwner = PUBLIC_LOCK_OWNER;
       }
+    } else {
+      // Corporate self-host: name-only, no ownership lock.
+      nextOwner = null;
     }
 
     const ab = await request.arrayBuffer();
@@ -434,7 +466,7 @@ async function handleUpload(request) {
       buffer,
       filename,
       parsed.sheets.map((s) => ({ name: s.name })),
-      access.mode === 'identity' ? access.identity.sub : null
+      nextOwner
     );
     cachedDoc = null;
     const doc = publicDocument(await loadDocument(true));
@@ -468,30 +500,19 @@ async function handleReviewer(request) {
 
 async function handleReleaseUpload(request) {
   await ensureSeeded();
-  try {
-    const access = await accessMode(request);
-    if (access.mode !== 'identity') {
-      return json(200, {
-        released: false,
-        authRequired: false,
-        uploaderSub: null,
-      });
-    }
-    assertRate(
-      writeBuckets,
-      clientKey(request, access.identity),
-      WRITE_RATE_WINDOW_MS,
-      WRITE_RATE_MAX,
-      'Too many writes; try again shortly'
-    );
-    await assertHostedOwner(access.identity, 'release upload ownership');
-    await store.releaseUploadOwner();
-    return json(200, { released: true, uploaderSub: null });
-  } catch (err) {
-    return json(err.status || 400, {
-      error: err.message || 'Could not release ownership',
+  // Disabled: releasing ownership recreated an unowned workbook any signed-in
+  // person could seize. Self-host has no ownership lock anyway.
+  if (!isCursorHosted()) {
+    return json(200, {
+      released: false,
+      authRequired: false,
+      uploaderSub: null,
     });
   }
+  return json(403, {
+    error: 'Ownership transfer is disabled',
+    released: false,
+  });
 }
 
 async function handleClearReview(request) {
@@ -505,8 +526,23 @@ async function handleClearReview(request) {
       WRITE_RATE_MAX,
       'Too many writes; try again shortly'
     );
-    if (access.mode === 'identity') {
-      await assertHostedOwner(access.identity, 'clear review data');
+    if (isCursorHosted()) {
+      // Hosted: only the real workbook owner may wipe everyone's reviews.
+      if (access.mode !== 'identity') {
+        return json(403, {
+          error: 'Sign-in required to clear review data',
+        });
+      }
+      const meta = await store.loadMeta();
+      if (
+        !meta.uploaderSub ||
+        meta.uploaderSub === PUBLIC_LOCK_OWNER ||
+        meta.uploaderSub !== access.identity.sub
+      ) {
+        return json(403, {
+          error: 'Only the workbook owner can clear review data',
+        });
+      }
     }
     await store.clearReviewData();
     cachedDoc = null;
