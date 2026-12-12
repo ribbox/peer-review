@@ -46,14 +46,16 @@ const MIME = {
 /** @type {Map<import('ws').WebSocket, { name?: string, sub?: string }>} */
 const clients = new Map();
 
+function isSelfHostOpen() {
+  return (
+    typeof process.env.PEER_REVIEW_SELF_HOST === 'string' &&
+    process.env.PEER_REVIEW_SELF_HOST.trim() === '1'
+  );
+}
+
+/** Fail closed unless PEER_REVIEW_SELF_HOST=1 (see web-handlers.js). */
 function isCursorHosted() {
-  const appId =
-    typeof process.env.CURSOR_APP_ID === 'string'
-      ? process.env.CURSOR_APP_ID.trim()
-      : '';
-  const vercel =
-    typeof process.env.VERCEL === 'string' ? process.env.VERCEL.trim() : '';
-  return appId !== '' || vercel !== '';
+  return !isSelfHostOpen();
 }
 
 function pathnameOf(req) {

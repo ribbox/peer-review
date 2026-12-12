@@ -5,8 +5,8 @@
   "private": true,
   "main": "server/index.js",
   "scripts": {
-    "start": "node server/index.js",
-    "dev": "next dev -p 3847",
+    "start": "PEER_REVIEW_SELF_HOST=1 node server/index.js",
+    "dev": "PEER_REVIEW_SELF_HOST=1 next dev -p 3847",
     "build": "next build && node scripts/migrate.mjs",
     "start:web": "next start -p 3847",
     "make-sample": "node scripts/make-sample.js"

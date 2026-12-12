@@ -86,7 +86,7 @@ Excel: one row per comment; if several suggestions share the row, extra rows rep
 |--------|------|---------|
 | GET | `/api/document` | Current workbook model + comments + suggestions |
 | POST | `/api/upload` | Multipart `.xlsx` upload (`file` field); clears review data |
-| POST | `/api/release-upload` | Hosted: owner-only — clear ownership so another viewer can claim via upload |
+| POST | `/api/release-upload` | Disabled on hosted (ownership is not transferable) |
 | POST | `/api/clear-review` | Clear comments/suggestions (hosted: owner-only) |
 | POST | `/api/comments` | Add a cell/row comment (`category`: `min` / `maj` / `cmt`) |
 | POST | `/api/suggestions` | Add/replace a row suggestion for the author |
@@ -98,16 +98,16 @@ Excel: one row per comment; if several suggestions share the row, extra rows rep
 
 | Mode | How it is detected | Identity |
 |------|--------------------|----------|
-| Corporate self-host | `CURSOR_APP_ID` and `VERCEL` unset | Typed display name only |
-| Grok Build / Cursor hosted | `CURSOR_APP_ID` or `VERCEL` set | Signed-in Cursor viewer required for writes and `/ws` |
+| Corporate self-host | `PEER_REVIEW_SELF_HOST=1` (`npm start` sets this) | Typed display name only |
+| Grok Build / Cursor hosted | Self-host flag unset (default; fail closed) | Signed-in Cursor person required for document read/write and `/ws` |
 
-On hosted apps, the first person to replace the seeded sample owns further uploads. Only that owner can replace the workbook, clear review data, or `POST /api/release-upload` to hand ownership off. Self-host never sets upload ownership.
+On hosted apps there is no seeded sample (empty until someone uploads). Document load, writes, download, and export require a signed-in Cursor person (private or team visibility). The first uploader owns replace/clear rights; ownership cannot be released. Self-host keeps the sample seed and name-only access with no ownership lock.
 
 ## Notes
 
 - Access control on self-host is network reachability only.
 - Uploading a new workbook **clears** comments and suggestions (review caps reset with the document).
-- `POST /api/clear-review` clears review data without replacing the file (hosted: owner or unowned).
+- `POST /api/clear-review` clears review data without replacing the file (hosted: workbook owner only).
 - WebSocket `/ws` caps concurrent connections and message size; hosted requires sign-in.
-- Download/export endpoints are rate-limited and short-cache rebuilt workbooks.
+- Download/export endpoints are rate-limited (by signed-in subject on hosted) and short-cache rebuilt workbooks.
 - Optionally write a local `sample/sample-review.xlsx` with `npm run make-sample` (runtime does not require that file).
