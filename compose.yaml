@@ -20,6 +20,8 @@ services:
       PORT: "3847"
       HOST: "0.0.0.0"
       NODE_ENV: production
+      # When reverse-proxied at https://host/peer (Caddy handle_path /peer*), set:
+      # PEER_REVIEW_BASE_PATH: "/peer"
     volumes:
       - peer-review-data:/app/data
     healthcheck:

@@ -2,6 +2,20 @@
 
 const STORAGE_KEY = 'peer-review-display-name';
 
+/**
+ * Resolve app-relative paths against document.baseURI (honours <base href>,
+ * e.g. /peer/ behind Caddy handle_path). Pass paths like 'api/document' or '/api/document'.
+ */
+function appUrl(relPath) {
+  const rel = String(relPath || '').replace(/^\//, '');
+  return new URL(rel, document.baseURI);
+}
+
+function appHref(relPath) {
+  const u = appUrl(relPath);
+  return u.pathname + u.search;
+}
+
 const state = {
   name: localStorage.getItem(STORAGE_KEY) || '',
   /** When true (Grok Build / Cursor hosting), display names are claimed server-side. */
@@ -133,10 +147,11 @@ function connectWs() {
     startPolling();
   }, 2500);
 
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   let ws;
   try {
-    ws = new WebSocket(`${proto}//${location.host}/ws`);
+    const wsUrl = appUrl('ws');
+    wsUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(wsUrl);
   } catch {
     clearTimeout(fallback);
     startPolling();
@@ -202,7 +217,7 @@ function connectWs() {
 
 async function refreshDocument() {
   try {
-    const res = await fetch('/api/document', { cache: 'no-store' });
+    const res = await fetch(appUrl('api/document'), { cache: 'no-store' });
     const doc = await readJsonResponse(res);
     applyDocument(doc);
   } catch (err) {
@@ -548,7 +563,7 @@ function formatTime(iso) {
 }
 
 async function claimDisplayName(name) {
-  const res = await fetch('/api/reviewer', {
+  const res = await fetch(appUrl('api/reviewer'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name }),
@@ -628,7 +643,7 @@ el.commentSubmit.addEventListener('click', async () => {
 
   el.commentSubmit.disabled = true;
   try {
-    const res = await fetch('/api/comments', {
+    const res = await fetch(appUrl('api/comments'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -664,7 +679,7 @@ el.suggestionSubmit.addEventListener('click', async () => {
 
   el.suggestionSubmit.disabled = true;
   try {
-    const res = await fetch('/api/suggestions', {
+    const res = await fetch(appUrl('api/suggestions'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -718,7 +733,7 @@ el.fileInput.addEventListener('change', async () => {
   const form = new FormData();
   form.append('file', file, file.name);
   try {
-    const res = await fetch('/api/upload', { method: 'POST', body: form });
+    const res = await fetch(appUrl('api/upload'), { method: 'POST', body: form });
     const doc = await readJsonResponse(res);
     if (!res.ok) {
       alert(doc.error || 'Upload failed');
@@ -735,13 +750,20 @@ el.fileInput.addEventListener('change', async () => {
 (async function boot() {
   let me = { authRequired: false };
   try {
-    const res = await fetch('/api/me', { cache: 'no-store' });
+    const res = await fetch(appUrl('api/me'), { cache: 'no-store' });
     me = await readJsonResponse(res);
     state.authRequired = Boolean(me.authRequired);
   } catch (err) {
     console.error(err);
     state.authRequired = false;
   }
+
+  // Keep download/export hrefs aligned with <base href> / subpath deploys.
+  if (el.downloadLink) el.downloadLink.href = appHref('api/download');
+  const exportJson = el.exportDropdown?.querySelector('a[download$=".json"]');
+  const exportXlsx = el.exportDropdown?.querySelector('a[download$=".xlsx"]');
+  if (exportJson) exportJson.href = appHref('api/export?format=json');
+  if (exportXlsx) exportXlsx.href = appHref('api/export?format=xlsx');
 
   if (!state.name) {
     showGate();

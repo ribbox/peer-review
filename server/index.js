@@ -35,6 +35,8 @@ const HOST =
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const MAX_WS_CONNECTIONS = 100;
 const MAX_WS_MESSAGE_BYTES = 8 * 1024;
+const { basePathFromEnv, applyBasePathToHtml } = require('./base-path');
+const PUBLIC_BASE_PATH = basePathFromEnv();
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -87,10 +89,19 @@ function serveStatic(req, res, urlPath) {
       return;
     }
     const ext = path.extname(filePath);
-    res.writeHead(200, {
+    const headers = {
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Cache-Control': 'no-cache',
-    });
+    };
+    // Inject <base href> so relative CSS/JS/API URLs work under /peer (Caddy handle_path).
+    if (path.basename(filePath) === 'index.html') {
+      const html = applyBasePathToHtml(data.toString('utf8'), PUBLIC_BASE_PATH);
+      const body = Buffer.from(html, 'utf8');
+      res.writeHead(200, { ...headers, 'Content-Length': body.length });
+      res.end(body);
+      return;
+    }
+    res.writeHead(200, headers);
     res.end(data);
   });
 }
@@ -319,12 +330,18 @@ async function main() {
   await ensureSeeded();
   await loadDocument(true);
   server.listen(PORT, HOST, () => {
+    const publicPath = PUBLIC_BASE_PATH || '';
     console.log(
       `Peer review server listening on http://${HOST}:${PORT}` +
         (HOST === '0.0.0.0' || HOST === '::'
           ? ` (reachable via this host's LAN IP, e.g. http://192.168.x.x:${PORT})`
           : '')
     );
+    if (publicPath) {
+      console.log(
+        `Public base path ${publicPath}/ (set PEER_REVIEW_BASE_PATH for reverse-proxy subpaths)`
+      );
+    }
   });
 }
 
