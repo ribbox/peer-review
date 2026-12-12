@@ -34,6 +34,17 @@ Open **http://localhost:3847** (override with `PORT=8080 npm start`).
 
 On first start, if no workbook is stored yet, the server builds a sample workbook from inspectable `sample/sample-data.json`.
 
+### Grok Build / Next hosting
+
+Published apps use Next.js App Router API routes (`app/api/*`) plus Postgres (`cursor-app.json`). Locally you can exercise that path with:
+
+```bash
+npm run build
+npm run start:web
+```
+
+Corporate self-host keeps `npm start` (Node HTTP + WebSocket, file-backed `data/`).
+
 ## How it works
 
 1. Enter a **display name** (stored in the browser for convenience).
@@ -75,8 +86,8 @@ Excel: one row per comment; if several suggestions share the row, extra rows rep
 |--------|------|---------|
 | GET | `/api/document` | Current workbook model + comments + suggestions |
 | POST | `/api/upload` | Multipart `.xlsx` upload (`file` field); clears review data |
-| POST | `/api/release-upload` | Hosted: clear workbook ownership so another viewer can replace |
-| POST | `/api/clear-review` | Clear comments/suggestions without replacing the file |
+| POST | `/api/release-upload` | Hosted: owner-only — clear ownership so another viewer can claim via upload |
+| POST | `/api/clear-review` | Clear comments/suggestions (hosted: owner-only) |
 | POST | `/api/comments` | Add a cell/row comment (`category`: `min` / `maj` / `cmt`) |
 | POST | `/api/suggestions` | Add/replace a row suggestion for the author |
 | GET | `/api/download` | Download workbook with suggestions column (rate-limited) |
@@ -90,7 +101,7 @@ Excel: one row per comment; if several suggestions share the row, extra rows rep
 | Corporate self-host | `CURSOR_APP_ID` and `VERCEL` unset | Typed display name only |
 | Grok Build / Cursor hosted | `CURSOR_APP_ID` or `VERCEL` set | Signed-in Cursor viewer required for writes and `/ws` |
 
-On hosted apps, the first person to replace the seeded sample owns further uploads. Any signed-in teammate can `POST /api/release-upload` if that owner is unavailable. Self-host never sets upload ownership.
+On hosted apps, the first person to replace the seeded sample owns further uploads. Only that owner can replace the workbook, clear review data, or `POST /api/release-upload` to hand ownership off. Self-host never sets upload ownership.
 
 ## Notes
 

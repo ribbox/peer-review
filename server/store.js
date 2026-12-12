@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { normalizeCategory, categoryTag } = require('./export');
+const { sql, useDatabase } = require('./db');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const META_PATH = path.join(DATA_DIR, 'document.json');
@@ -10,6 +11,17 @@ const WORKBOOK_PATH = path.join(DATA_DIR, 'workbook.xlsx');
 
 const MAX_COMMENTS = 2_000;
 const MAX_SUGGESTIONS = 2_000;
+const MAX_COMMENTS_PER_AUTHOR = 100;
+const MAX_SUGGESTIONS_PER_AUTHOR = 100;
+
+function authorBucketKey(item) {
+  if (item && typeof item.authorSub === 'string' && item.authorSub) {
+    return `sub:${item.authorSub}`;
+  }
+  return `name:${String((item && item.author) || '')
+    .trim()
+    .toLowerCase()}`;
+}
 
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
@@ -25,7 +37,6 @@ function defaultMeta() {
     sheets: [],
     comments: [],
     suggestions: [],
-    /** @type {Record<string, string>} viewer sub → claimed display name */
     reviewers: {},
   };
 }
@@ -39,59 +50,81 @@ function normalizeComment(comment) {
   };
 }
 
-function loadMeta() {
+function normalizeMeta(parsed) {
+  return {
+    ...defaultMeta(),
+    ...parsed,
+    comments: Array.isArray(parsed.comments)
+      ? parsed.comments.map(normalizeComment)
+      : [],
+    suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : [],
+    sheets: Array.isArray(parsed.sheets) ? parsed.sheets : [],
+    reviewers:
+      parsed.reviewers && typeof parsed.reviewers === 'object'
+        ? parsed.reviewers
+        : {},
+    uploaderSub:
+      typeof parsed.uploaderSub === 'string' ? parsed.uploaderSub : null,
+  };
+}
+
+function loadMetaFile() {
   ensureDataDir();
-  if (!fs.existsSync(META_PATH)) {
-    return defaultMeta();
-  }
+  if (!fs.existsSync(META_PATH)) return defaultMeta();
   try {
-    const raw = fs.readFileSync(META_PATH, 'utf8');
-    const parsed = JSON.parse(raw);
-    return {
-      ...defaultMeta(),
-      ...parsed,
-      comments: Array.isArray(parsed.comments)
-        ? parsed.comments.map(normalizeComment)
-        : [],
-      suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : [],
-      sheets: Array.isArray(parsed.sheets) ? parsed.sheets : [],
-      reviewers:
-        parsed.reviewers && typeof parsed.reviewers === 'object'
-          ? parsed.reviewers
-          : {},
-      uploaderSub:
-        typeof parsed.uploaderSub === 'string' ? parsed.uploaderSub : null,
-    };
+    return normalizeMeta(JSON.parse(fs.readFileSync(META_PATH, 'utf8')));
   } catch {
     return defaultMeta();
   }
 }
 
-function saveMeta(meta) {
+function saveMetaFile(meta) {
   ensureDataDir();
   const tmp = META_PATH + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(meta, null, 2), 'utf8');
   fs.renameSync(tmp, META_PATH);
 }
 
-function hasWorkbook() {
+async function loadMetaDb() {
+  const rows = await sql('select payload from app_meta where id = 1');
+  if (!rows.length || !rows[0].payload) return defaultMeta();
+  const payload =
+    typeof rows[0].payload === 'string'
+      ? JSON.parse(rows[0].payload)
+      : rows[0].payload;
+  return normalizeMeta(payload || {});
+}
+
+async function saveMetaDb(meta) {
+  await sql(
+    `insert into app_meta (id, payload) values (1, $1::jsonb)
+     on conflict (id) do update set payload = excluded.payload`,
+    [JSON.stringify(meta)]
+  );
+}
+
+async function loadMeta() {
+  if (useDatabase()) return loadMetaDb();
+  return loadMetaFile();
+}
+
+async function saveMeta(meta) {
+  if (useDatabase()) return saveMetaDb(meta);
+  return saveMetaFile(meta);
+}
+
+async function hasWorkbook() {
+  if (useDatabase()) {
+    const rows = await sql(
+      'select 1 as ok from workbook where id = 1 and bytes is not null'
+    );
+    return rows.length > 0;
+  }
   return fs.existsSync(WORKBOOK_PATH);
 }
 
-/**
- * Persist a new workbook. Always clears comments and suggestions so review
- * caps reset with each replace (sheet names may change; stale review data
- * must not survive).
- *
- * Ownership (hosted):
- * - `uploaderSub` string → set / take ownership
- * - `null` → leave ownership unset (sample seed / self-host)
- * - `undefined` → keep existing uploaderSub
- */
-function saveWorkbookBuffer(buffer, filename, sheets, uploaderSub) {
-  ensureDataDir();
-  fs.writeFileSync(WORKBOOK_PATH, buffer);
-  const meta = loadMeta();
+async function saveWorkbookBuffer(buffer, filename, sheets, uploaderSub) {
+  const meta = await loadMeta();
   meta.filename = filename;
   meta.uploadedAt = new Date().toISOString();
   meta.sheets = sheets;
@@ -100,50 +133,77 @@ function saveWorkbookBuffer(buffer, filename, sheets, uploaderSub) {
   }
   meta.comments = [];
   meta.suggestions = [];
-  saveMeta(meta);
+
+  if (useDatabase()) {
+    await sql(
+      `insert into workbook (id, bytes, filename, uploaded_at)
+       values (1, $1, $2, $3::timestamptz)
+       on conflict (id) do update set
+         bytes = excluded.bytes,
+         filename = excluded.filename,
+         uploaded_at = excluded.uploaded_at`,
+      [buffer, filename, meta.uploadedAt]
+    );
+    await saveMetaDb(meta);
+    return meta;
+  }
+
+  ensureDataDir();
+  fs.writeFileSync(WORKBOOK_PATH, buffer);
+  saveMetaFile(meta);
   return meta;
 }
 
-/** Clear comments and suggestions without changing the workbook bytes. */
-function clearReviewData() {
-  const meta = loadMeta();
+async function clearReviewData() {
+  const meta = await loadMeta();
   meta.comments = [];
   meta.suggestions = [];
-  saveMeta(meta);
+  await saveMeta(meta);
   return meta;
 }
 
-/**
- * Drop workbook ownership so another hosted viewer can replace the file.
- * Does not delete the workbook or review data by itself.
- */
-function releaseUploadOwner() {
-  const meta = loadMeta();
+async function releaseUploadOwner() {
+  const meta = await loadMeta();
   meta.uploaderSub = null;
-  saveMeta(meta);
+  await saveMeta(meta);
   return meta;
 }
 
-function readWorkbookBuffer() {
-  if (!hasWorkbook()) return null;
+async function readWorkbookBuffer() {
+  if (!(await hasWorkbook())) return null;
+  if (useDatabase()) {
+    const rows = await sql('select bytes from workbook where id = 1');
+    if (!rows.length || rows[0].bytes == null) return null;
+    return Buffer.isBuffer(rows[0].bytes)
+      ? rows[0].bytes
+      : Buffer.from(rows[0].bytes);
+  }
   return fs.readFileSync(WORKBOOK_PATH);
 }
 
-function addComment(comment) {
-  const meta = loadMeta();
+async function addComment(comment) {
+  const meta = await loadMeta();
   if (meta.comments.length >= MAX_COMMENTS) {
     const err = new Error(`Comment limit reached (max ${MAX_COMMENTS})`);
     err.status = 429;
     throw err;
   }
+  const key = authorBucketKey(comment);
+  const mine = meta.comments.filter((c) => authorBucketKey(c) === key).length;
+  if (mine >= MAX_COMMENTS_PER_AUTHOR) {
+    const err = new Error(
+      `Your comment limit reached (max ${MAX_COMMENTS_PER_AUTHOR} per reviewer)`
+    );
+    err.status = 429;
+    throw err;
+  }
   meta.comments.push(comment);
-  saveMeta(meta);
+  await saveMeta(meta);
   return comment;
 }
 
-function addSuggestion(suggestion) {
-  const meta = loadMeta();
-  // One suggestion per sheet+row from a given reviewer replaces prior.
+async function addSuggestion(suggestion) {
+  const meta = await loadMeta();
   const next = meta.suggestions.filter(
     (s) =>
       !(
@@ -159,24 +219,29 @@ function addSuggestion(suggestion) {
     err.status = 429;
     throw err;
   }
+  const key = authorBucketKey(suggestion);
+  const mine = next.filter((s) => authorBucketKey(s) === key).length;
+  if (mine >= MAX_SUGGESTIONS_PER_AUTHOR) {
+    const err = new Error(
+      `Your suggestion limit reached (max ${MAX_SUGGESTIONS_PER_AUTHOR} per reviewer)`
+    );
+    err.status = 429;
+    throw err;
+  }
   next.push(suggestion);
   meta.suggestions = next;
-  saveMeta(meta);
+  await saveMeta(meta);
   return suggestion;
 }
 
-/**
- * Bind a display name to a verified viewer sub.
- * Names are unique across reviewers (case-insensitive).
- */
-function claimReviewerName(sub, name) {
+async function claimReviewerName(sub, name) {
   const cleaned = String(name || '').trim().slice(0, 80);
   if (!sub || !cleaned) {
     const err = new Error('name is required');
     err.status = 400;
     throw err;
   }
-  const meta = loadMeta();
+  const meta = await loadMeta();
   const lower = cleaned.toLowerCase();
   for (const [otherSub, otherName] of Object.entries(meta.reviewers)) {
     if (otherSub === sub) continue;
@@ -187,13 +252,13 @@ function claimReviewerName(sub, name) {
     }
   }
   meta.reviewers[sub] = cleaned;
-  saveMeta(meta);
+  await saveMeta(meta);
   return cleaned;
 }
 
-function getReviewerName(sub) {
+async function getReviewerName(sub) {
   if (!sub) return null;
-  const meta = loadMeta();
+  const meta = await loadMeta();
   return meta.reviewers[sub] || null;
 }
 
@@ -205,6 +270,8 @@ module.exports = {
   DATA_DIR,
   MAX_COMMENTS,
   MAX_SUGGESTIONS,
+  MAX_COMMENTS_PER_AUTHOR,
+  MAX_SUGGESTIONS_PER_AUTHOR,
   loadMeta,
   saveMeta,
   hasWorkbook,
@@ -217,4 +284,5 @@ module.exports = {
   claimReviewerName,
   getReviewerName,
   workbookPath,
+  useDatabase,
 };

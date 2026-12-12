@@ -11,7 +11,36 @@ const state = {
   selection: null, // { row, col, scope: 'cell'|'row' }
   ws: null,
   reconnectTimer: null,
+  pollTimer: null,
+  liveMode: 'connecting', // connecting | ws | polling | offline
 };
+
+/** Parse JSON only when the response is JSON; otherwise surface a clear error. */
+async function readJsonResponse(res) {
+  const text = await res.text();
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  const looksJson =
+    ct.includes('application/json') ||
+    (text.length > 0 && (text[0] === '{' || text[0] === '['));
+  if (!looksJson) {
+    const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 140);
+    const err = new Error(
+      snippet
+        ? `HTTP ${res.status}: ${snippet}`
+        : `HTTP ${res.status} (non-JSON response)`
+    );
+    err.status = res.status;
+    err.body = null;
+    throw err;
+  }
+  try {
+    return text ? JSON.parse(text) : {};
+  } catch {
+    const err = new Error(`Invalid JSON (HTTP ${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+}
 
 const el = {
   gate: document.getElementById('name-gate'),
@@ -78,16 +107,49 @@ function setConn(stateName, label) {
   el.connStatus.textContent = label;
 }
 
+function startPolling() {
+  if (state.pollTimer) return;
+  state.liveMode = 'polling';
+  setConn('live', 'Live (refresh)');
+  state.pollTimer = setInterval(() => {
+    refreshDocument().catch(() => {});
+  }, 2500);
+}
+
+function stopPolling() {
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+}
+
 function connectWs() {
   if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
+  // Hosted serverless has no /ws — fall back to polling after a short wait.
+  const fallback = setTimeout(() => {
+    if (state.liveMode === 'ws') return;
+    startPolling();
+  }, 2500);
+
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  let ws;
+  try {
+    ws = new WebSocket(`${proto}//${location.host}/ws`);
+  } catch {
+    clearTimeout(fallback);
+    startPolling();
+    return;
+  }
   state.ws = ws;
+  state.liveMode = 'connecting';
   setConn('connecting', 'Connecting…');
 
   ws.addEventListener('open', () => {
+    clearTimeout(fallback);
+    stopPolling();
+    state.liveMode = 'ws';
     setConn('live', 'Live');
     ws.send(JSON.stringify({ type: 'hello', name: state.name }));
   });
@@ -118,20 +180,30 @@ function connectWs() {
   });
 
   ws.addEventListener('close', () => {
-    setConn('offline', 'Reconnecting…');
-    clearTimeout(state.reconnectTimer);
-    state.reconnectTimer = setTimeout(connectWs, 1500);
+    clearTimeout(fallback);
+    if (state.liveMode === 'ws') {
+      state.liveMode = 'offline';
+      setConn('offline', 'Reconnecting…');
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = setTimeout(connectWs, 1500);
+    } else {
+      startPolling();
+    }
   });
 
   ws.addEventListener('error', () => {
-    ws.close();
+    try {
+      ws.close();
+    } catch {
+      /* ignore */
+    }
   });
 }
 
 async function refreshDocument() {
   try {
     const res = await fetch('/api/document', { cache: 'no-store' });
-    const doc = await res.json();
+    const doc = await readJsonResponse(res);
     applyDocument(doc);
   } catch (err) {
     console.error(err);
@@ -403,7 +475,7 @@ async function claimDisplayName(name) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name }),
   });
-  const body = await res.json().catch(() => ({}));
+  const body = await readJsonResponse(res);
   if (!res.ok) {
     throw new Error(body.error || 'Could not claim display name');
   }
@@ -483,16 +555,13 @@ el.commentSubmit.addEventListener('click', async () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    const comment = await readJsonResponse(res);
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      alert(err.error || 'Could not post comment');
+      alert(comment.error || 'Could not post comment');
       return;
     }
     el.commentText.value = '';
-    // Live path also updates via websocket; still apply locally for snappy UI.
-    const comment = await res.json();
     state.document.comments = [...(state.document.comments || []), comment];
-    // Deduplicate by id if ws already delivered.
     const seen = new Set();
     state.document.comments = state.document.comments.filter((c) => {
       if (seen.has(c.id)) return false;
@@ -502,6 +571,8 @@ el.commentSubmit.addEventListener('click', async () => {
     el.exportMenu.hidden = false;
     renderGrid();
     renderComments();
+  } catch (err) {
+    alert(err.message || 'Could not post comment');
   } finally {
     updateSidePanel();
   }
@@ -525,15 +596,16 @@ el.suggestionSubmit.addEventListener('click', async () => {
         text,
       }),
     });
+    const body = await readJsonResponse(res);
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      alert(err.error || 'Could not add suggestion');
+      alert(body.error || 'Could not add suggestion');
       return;
     }
-    const body = await res.json();
     if (body.document) applyDocument(body.document);
     el.exportMenu.hidden = false;
     el.suggestionText.value = '';
+  } catch (err) {
+    alert(err.message || 'Could not add suggestion');
   } finally {
     updateSidePanel();
   }
@@ -569,7 +641,7 @@ el.fileInput.addEventListener('change', async () => {
   form.append('file', file, file.name);
   try {
     const res = await fetch('/api/upload', { method: 'POST', body: form });
-    const doc = await res.json();
+    const doc = await readJsonResponse(res);
     if (!res.ok) {
       alert(doc.error || 'Upload failed');
       return;
@@ -577,7 +649,7 @@ el.fileInput.addEventListener('change', async () => {
     state.selection = null;
     applyDocument(doc);
   } catch (err) {
-    alert('Upload failed: ' + err.message);
+    alert('Upload failed: ' + (err.message || String(err)));
   }
 });
 
@@ -585,7 +657,8 @@ el.fileInput.addEventListener('change', async () => {
 (async function boot() {
   let me = { authRequired: false };
   try {
-    me = await fetch('/api/me', { cache: 'no-store' }).then((r) => r.json());
+    const res = await fetch('/api/me', { cache: 'no-store' });
+    me = await readJsonResponse(res);
     state.authRequired = Boolean(me.authRequired);
   } catch (err) {
     console.error(err);
