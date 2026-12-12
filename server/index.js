@@ -21,6 +21,7 @@ const {
   handleClearReview,
   handleComments,
   handleSuggestions,
+  handleRowOks,
   ensureSeeded,
   loadDocument,
   publicDocument,
@@ -196,6 +197,21 @@ async function handleApi(req, res, pathname) {
         broadcast({
           type: 'suggestion',
           suggestion: body.suggestion,
+          document: body.document,
+        });
+      } catch (err) {
+        console.error(err);
+      }
+    }
+  } else if (req.method === 'POST' && pathname === '/api/oks') {
+    response = await handleRowOks(request);
+    if (response.ok) {
+      try {
+        const body = await response.clone().json();
+        broadcast({
+          type: 'rowOk',
+          ok: body.ok,
+          rowOk: body.rowOk,
           document: body.document,
         });
       } catch (err) {

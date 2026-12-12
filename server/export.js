@@ -126,13 +126,23 @@ function buildExportDocument(meta) {
     return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
   });
 
+  const rowOks = Array.isArray(meta.rowOks) ? meta.rowOks : [];
+
   return {
     exportedAt: new Date().toISOString(),
     filename: meta.filename || null,
     uploadedAt: meta.uploadedAt || null,
     commentCount: comments.length,
     suggestionCount: suggestions.length,
+    rowOkCount: rowOks.length,
     comments: items,
+    rowOks: rowOks.map((o) => ({
+      id: o.id,
+      author: o.author,
+      sheet: o.sheet,
+      row: o.row,
+      createdAt: o.createdAt,
+    })),
   };
 }
 
@@ -179,6 +189,28 @@ async function buildExportXlsx(exportDoc) {
         suggestionAt: suggestion ? suggestion.createdAt : '',
       });
     });
+  }
+
+  const oks = Array.isArray(exportDoc.rowOks) ? exportDoc.rowOks : [];
+  if (oks.length) {
+    const okSheet = wb.addWorksheet('Row OK', {
+      views: [{ state: 'frozen', ySplit: 1 }],
+    });
+    okSheet.columns = [
+      { header: 'Sheet', key: 'sheet', width: 18 },
+      { header: 'Row', key: 'row', width: 10 },
+      { header: 'Reviewer', key: 'author', width: 22 },
+      { header: 'Marked at', key: 'createdAt', width: 22 },
+    ];
+    okSheet.getRow(1).font = { bold: true };
+    for (const o of oks) {
+      okSheet.addRow({
+        sheet: o.sheet || '',
+        row: o.row,
+        author: o.author || '',
+        createdAt: o.createdAt || '',
+      });
+    }
   }
 
   const buffer = await wb.xlsx.writeBuffer();

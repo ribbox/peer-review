@@ -120,6 +120,19 @@
           </div>
 
           <div class="side-block">
+            <h3>Line OK</h3>
+            <p class="hint">
+              Mark this row as OK for your review. Multiple reviewers can each
+              tick their own box.
+            </p>
+            <label class="check ok-check">
+              <input type="checkbox" id="row-ok-check" disabled />
+              This line is OK
+            </label>
+            <p id="row-ok-list" class="ok-list muted" aria-live="polite"></p>
+          </div>
+
+          <div class="side-block">
             <h3>Suggestion</h3>
             <p class="hint">
               Writes into the <strong>Suggestions</strong> column for the selected

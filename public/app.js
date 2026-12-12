@@ -80,6 +80,8 @@ const el = {
   commentSubmit: document.getElementById('comment-submit'),
   suggestionText: document.getElementById('suggestion-text'),
   suggestionSubmit: document.getElementById('suggestion-submit'),
+  rowOkCheck: document.getElementById('row-ok-check'),
+  rowOkList: document.getElementById('row-ok-list'),
   commentList: document.getElementById('comment-list'),
 };
 
@@ -186,6 +188,8 @@ function connectWs() {
       renderComments();
     } else if (msg.type === 'suggestion' && msg.document) {
       applyDocument(msg.document);
+    } else if (msg.type === 'rowOk' && msg.document) {
+      applyDocument(msg.document);
     } else if (msg.type === 'presence') {
       const names = (msg.reviewers || []).filter(Boolean);
       el.presence.textContent = names.length
@@ -240,7 +244,11 @@ function applyDocument(doc) {
     ? doc.filename || 'Workbook'
     : 'No document';
   el.downloadLink.hidden = !doc.hasDocument;
-  el.exportMenu.hidden = !(doc.comments?.length || doc.suggestions?.length);
+  el.exportMenu.hidden = !(
+    doc.comments?.length ||
+    doc.suggestions?.length ||
+    doc.rowOks?.length
+  );
   renderTabs();
   renderGrid();
   updateSidePanel();
@@ -295,10 +303,11 @@ const reviewerColorIndex = new Map();
 
 function seedReviewerColorsFromDocument() {
   const comments = state.document?.comments || [];
+  const oks = state.document?.rowOks || [];
   const keys = [];
   const seen = new Set();
-  for (const c of comments) {
-    const key = normalizeReviewerKey(c.author);
+  for (const item of [...comments, ...oks]) {
+    const key = normalizeReviewerKey(item.author);
     if (!key || seen.has(key)) continue;
     seen.add(key);
     keys.push(key);
@@ -309,6 +318,33 @@ function seedReviewerColorsFromDocument() {
       reviewerColorIndex.set(key, reviewerColorIndex.size);
     }
   }
+}
+
+function rowOksFor(sheetName, row) {
+  return (state.document?.rowOks || []).filter(
+    (o) => o.sheet === sheetName && o.row === row
+  );
+}
+
+function reviewersWhoOked(sheetName, row) {
+  const byKey = new Map();
+  for (const o of rowOksFor(sheetName, row)) {
+    const display = String(o.author || '').trim();
+    if (!display) continue;
+    const key = normalizeReviewerKey(display);
+    if (!byKey.has(key)) byKey.set(key, display);
+  }
+  return [...byKey.values()].sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: 'base' })
+  );
+}
+
+function currentUserOked(sheetName, row) {
+  const me = normalizeReviewerKey(state.name);
+  if (!me) return false;
+  return rowOksFor(sheetName, row).some(
+    (o) => normalizeReviewerKey(o.author) === me
+  );
 }
 
 /** Stable colour per display name (case-insensitive). Golden-angle slots stay visually distinct. */
@@ -402,8 +438,38 @@ function renderGrid() {
 
     const rh = document.createElement('td');
     rh.className = 'row-head';
-    rh.textContent = String(row.rowIndex);
-    rh.title = 'Select entire row';
+    const okNames = reviewersWhoOked(sheet.name, row.rowIndex);
+    if (okNames.length) {
+      rh.classList.add('row-ok');
+      tr.classList.add('has-row-ok');
+    }
+    const rowLabel = document.createElement('span');
+    rowLabel.className = 'row-num';
+    rowLabel.textContent = String(row.rowIndex);
+    rh.appendChild(rowLabel);
+    if (okNames.length) {
+      const okMarks = document.createElement('span');
+      okMarks.className = 'row-ok-marks';
+      okMarks.title = `OK: ${okNames.join(', ')}`;
+      okMarks.setAttribute(
+        'aria-label',
+        okNames.length === 1
+          ? `Marked OK by ${okNames[0]}`
+          : `Marked OK by ${okNames.join(', ')}`
+      );
+      for (const name of okNames) {
+        const tick = document.createElement('span');
+        tick.className = 'row-ok-tick';
+        tick.style.backgroundColor = colorForReviewer(name);
+        tick.title = name;
+        tick.textContent = '✓';
+        okMarks.appendChild(tick);
+      }
+      rh.appendChild(okMarks);
+    }
+    rh.title = okNames.length
+      ? `Select entire row · OK: ${okNames.join(', ')}`
+      : 'Select entire row';
     rh.addEventListener('click', (e) => {
       e.stopPropagation();
       selectRow(row.rowIndex);
@@ -469,9 +535,12 @@ function updateSidePanel() {
   el.commentSubmit.disabled = !enabled;
   el.suggestionText.disabled = !enabled;
   el.suggestionSubmit.disabled = !enabled;
+  el.rowOkCheck.disabled = !enabled;
 
   if (!enabled) {
     el.selectionLabel.textContent = 'Select a cell or row';
+    el.rowOkCheck.checked = false;
+    el.rowOkList.textContent = '';
     renderComments();
     return;
   }
@@ -481,7 +550,27 @@ function updateSidePanel() {
   } else {
     el.selectionLabel.textContent = `Cell ${colLetter(sel.col)}${sel.row} on “${sheet.name}”`;
   }
+  renderRowOk();
   renderComments();
+}
+
+function renderRowOk() {
+  const sheet = currentSheet();
+  const sel = state.selection;
+  if (!sheet || !sel) {
+    el.rowOkCheck.checked = false;
+    el.rowOkList.textContent = '';
+    return;
+  }
+  const names = reviewersWhoOked(sheet.name, sel.row);
+  el.rowOkCheck.checked = currentUserOked(sheet.name, sel.row);
+  if (!names.length) {
+    el.rowOkList.textContent = 'No one has marked this line OK yet.';
+  } else if (names.length === 1) {
+    el.rowOkList.textContent = `OK: ${names[0]}`;
+  } else {
+    el.rowOkList.textContent = `OK (${names.length}): ${names.join(', ')}`;
+  }
 }
 
 function renderComments() {
@@ -699,6 +788,46 @@ el.suggestionSubmit.addEventListener('click', async () => {
     el.suggestionText.value = '';
   } catch (err) {
     alert(err.message || 'Could not add suggestion');
+  } finally {
+    updateSidePanel();
+  }
+});
+
+el.rowOkCheck.addEventListener('change', async () => {
+  const sheet = currentSheet();
+  const sel = state.selection;
+  if (!sheet || !sel || !state.name) {
+    el.rowOkCheck.checked = false;
+    return;
+  }
+  const wantOk = el.rowOkCheck.checked;
+  el.rowOkCheck.disabled = true;
+  try {
+    const res = await fetch(appUrl('api/oks'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        author: state.name,
+        sheet: sheet.name,
+        row: sel.row,
+        ok: wantOk,
+      }),
+    });
+    const body = await readJsonResponse(res);
+    if (!res.ok) {
+      el.rowOkCheck.checked = !wantOk;
+      alert(body.error || 'Could not update line OK');
+      return;
+    }
+    if (body.document) applyDocument(body.document);
+    else {
+      el.exportMenu.hidden = false;
+      renderGrid();
+      renderRowOk();
+    }
+  } catch (err) {
+    el.rowOkCheck.checked = !wantOk;
+    alert(err.message || 'Could not update line OK');
   } finally {
     updateSidePanel();
   }

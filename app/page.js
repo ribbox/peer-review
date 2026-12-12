@@ -160,6 +160,19 @@ export default function Page() {
             </div>
 
             <div className="side-block">
+              <h3>Line OK</h3>
+              <p className="hint">
+                Mark this row as OK for your review. Multiple reviewers can each
+                tick their own box.
+              </p>
+              <label className="check ok-check">
+                <input type="checkbox" id="row-ok-check" disabled />
+                This line is OK
+              </label>
+              <p id="row-ok-list" className="ok-list muted" aria-live="polite"></p>
+            </div>
+
+            <div className="side-block">
               <h3>Suggestion</h3>
               <p className="hint">
                 Writes into the <strong>Suggestions</strong> column for the
