@@ -1,0 +1,55 @@
+# Version control
+.git/
+.gitignore
+
+# CI/CD
+.github/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Documentation (not needed in the image)
+*.md
+LICENSE
+docs/
+
+# Docker files (avoid recursive inclusion)
+Dockerfile*
+compose.yaml
+compose.*.yaml
+docker-compose*.yml
+docker-compose*.yaml
+.dockerignore
+
+# Environment and secrets
+**/.npmrc
+.env
+.env.*
+*.pem
+*.key
+
+# Node.js
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Build / runtime artifacts
+.next/
+.pglite/
+data/
+coverage/
+*.log
+.DS_Store
+
+# Hosted-only Next app routes are unused by the self-host Node server,
+# but they are tiny — keep them out of context noise where possible.
+app/
+migrations/
+scripts/
+cursor-app.json
+next.config.mjs
