@@ -212,6 +212,7 @@ async function refreshDocument() {
 
 function applyDocument(doc) {
   state.document = doc;
+  seedReviewerColorsFromDocument();
   if (doc.hasDocument && doc.sheets?.length) {
     if (!state.activeSheet || !doc.sheets.some((s) => s.name === state.activeSheet)) {
       state.activeSheet = doc.sheets[0].name;
@@ -268,14 +269,84 @@ function commentsForCell(sheetName, row, col) {
   );
 }
 
-function cellHasComment(sheetName, row, col) {
+function normalizeReviewerKey(name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase();
+}
+
+/** Session/document colour slots — same display name keeps the same hue. */
+const reviewerColorIndex = new Map();
+
+function seedReviewerColorsFromDocument() {
   const comments = state.document?.comments || [];
-  return comments.some(
-    (c) =>
-      c.sheet === sheetName &&
-      c.row === row &&
-      (c.scope === 'row' || (c.scope === 'cell' && c.col === col))
+  const keys = [];
+  const seen = new Set();
+  for (const c of comments) {
+    const key = normalizeReviewerKey(c.author);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    keys.push(key);
+  }
+  keys.sort((a, b) => a.localeCompare(b));
+  for (const key of keys) {
+    if (!reviewerColorIndex.has(key)) {
+      reviewerColorIndex.set(key, reviewerColorIndex.size);
+    }
+  }
+}
+
+/** Stable colour per display name (case-insensitive). Golden-angle slots stay visually distinct. */
+function colorForReviewer(name) {
+  const key = normalizeReviewerKey(name);
+  if (!key) return 'hsl(160 42% 38%)';
+  if (!reviewerColorIndex.has(key)) {
+    reviewerColorIndex.set(key, reviewerColorIndex.size);
+  }
+  const idx = reviewerColorIndex.get(key);
+  const hue = Math.round((idx * 137.508) % 360);
+  const sat = 60 + (idx % 8); // 60–67%
+  const light = 36 + (idx % 6); // 36–41%
+  return `hsl(${hue} ${sat}% ${light}%)`;
+}
+
+/** Distinct reviewers who commented on this cell (cell comments + row-scoped). */
+function reviewersForCell(sheetName, row, col) {
+  const comments = state.document?.comments || [];
+  const byKey = new Map();
+  for (const c of comments) {
+    if (c.sheet !== sheetName || c.row !== row) continue;
+    if (!(c.scope === 'row' || (c.scope === 'cell' && c.col === col))) continue;
+    const display = String(c.author || '').trim();
+    if (!display) continue;
+    const key = normalizeReviewerKey(display);
+    if (!byKey.has(key)) byKey.set(key, display);
+  }
+  return [...byKey.values()].sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: 'base' })
   );
+}
+
+function appendCommentMarks(td, reviewers) {
+  if (!reviewers.length) return;
+  td.classList.add('has-comment');
+  const marks = document.createElement('span');
+  marks.className = 'comment-marks';
+  marks.title = reviewers.join(', ');
+  marks.setAttribute(
+    'aria-label',
+    reviewers.length === 1
+      ? `Comment from ${reviewers[0]}`
+      : `Comments from ${reviewers.join(', ')}`
+  );
+  for (const name of reviewers) {
+    const dot = document.createElement('span');
+    dot.className = 'comment-dot';
+    dot.style.backgroundColor = colorForReviewer(name);
+    dot.title = name;
+    marks.appendChild(dot);
+  }
+  td.appendChild(marks);
 }
 
 function renderGrid() {
@@ -328,9 +399,10 @@ function renderGrid() {
       const td = document.createElement('td');
       td.textContent = value;
       if (colIdx === sheet.suggestionColIndex) td.classList.add('suggest-col');
-      if (cellHasComment(sheet.name, row.rowIndex, colIdx)) {
-        td.classList.add('has-comment');
-      }
+      appendCommentMarks(
+        td,
+        reviewersForCell(sheet.name, row.rowIndex, colIdx)
+      );
       if (
         state.selection &&
         state.selection.scope === 'cell' &&
@@ -431,6 +503,8 @@ function renderComments() {
       const info = categoryInfo(c.category || c.categoryTag);
       const li = document.createElement('li');
       li.dataset.category = info.tag.slice(1);
+      const authorColor = colorForReviewer(c.author);
+      li.style.borderLeftColor = authorColor;
       const meta = document.createElement('div');
       meta.className = 'meta';
       const who = document.createElement('span');
@@ -439,9 +513,13 @@ function renderComments() {
       badge.className = `cat-badge cat-${info.tag.slice(1)}`;
       badge.textContent = info.tag;
       badge.title = info.label;
+      const authorDot = document.createElement('span');
+      authorDot.className = 'comment-dot author-dot';
+      authorDot.style.backgroundColor = authorColor;
+      authorDot.title = c.author;
       const author = document.createElement('span');
       author.textContent = c.author;
-      who.append(badge, author);
+      who.append(badge, authorDot, author);
       const when = document.createElement('span');
       when.textContent =
         c.scope === 'row'
