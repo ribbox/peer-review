@@ -34,6 +34,17 @@ Open **http://localhost:3847** (override with `PORT=8080 npm start`).
 
 On first start, if no workbook is stored yet, the server builds a sample workbook from inspectable `sample/sample-data.json`.
 
+### Grok Build / Next hosting
+
+Published apps use Next.js App Router API routes (`app/api/*`) plus Postgres (`cursor-app.json`). Locally you can exercise that path with:
+
+```bash
+npm run build
+npm run start:web
+```
+
+Corporate self-host keeps `npm start` (Node HTTP + WebSocket, file-backed `data/`).
+
 ## How it works
 
 1. Enter a **display name** (stored in the browser for convenience).
