@@ -22,19 +22,36 @@ function basePathFromEnv(env = process.env) {
 }
 
 /**
- * Inject <base href> + window.__PEER_REVIEW_BASE__ into index.html so relative
- * asset/API URLs resolve under the public prefix (works with handle_path strip).
+ * Inject <base href> + window.__PEER_REVIEW_BASE__ into index.html when a
+ * public subpath is configured (e.g. /peer behind Caddy handle_path).
+ *
+ * When BASE_PATH is unset, leave HTML unchanged so relative URLs resolve from
+ * the page URL (e.g. /peer/styles.css). Injecting <base href="/"> would break
+ * subpath proxies that forgot to set PEER_REVIEW_BASE_PATH.
  */
 function applyBasePathToHtml(html, basePath) {
   const base = normalizeBasePath(basePath);
-  const baseHref = base ? `${base}/` : '/';
+  if (!base) return html;
+
   const safeJson = JSON.stringify(base);
-  const snippet = `<base href="${baseHref}" />\n    <script>window.__PEER_REVIEW_BASE__=${safeJson};</script>`;
+  const snippet = `<base href="${base}/" />\n    <script>window.__PEER_REVIEW_BASE__=${safeJson};</script>`;
   if (/<base\s/i.test(html)) {
-    return html.replace(
-      /<script>\s*window\.__PEER_REVIEW_BASE__\s*=\s*[^;]+;\s*<\/script>/i,
-      `<script>window.__PEER_REVIEW_BASE__=${safeJson};</script>`
+    let next = html.replace(
+      /<base\s[^>]*>/i,
+      `<base href="${base}/" />`
     );
+    if (/window\.__PEER_REVIEW_BASE__/i.test(next)) {
+      next = next.replace(
+        /<script>\s*window\.__PEER_REVIEW_BASE__\s*=\s*[^;]+;\s*<\/script>/i,
+        `<script>window.__PEER_REVIEW_BASE__=${safeJson};</script>`
+      );
+    } else if (/<head[^>]*>/i.test(next)) {
+      next = next.replace(
+        /<head([^>]*)>/i,
+        `<head$1>\n    <script>window.__PEER_REVIEW_BASE__=${safeJson};</script>`
+      );
+    }
+    return next;
   }
   if (/<head[^>]*>/i.test(html)) {
     return html.replace(/<head([^>]*)>/i, `<head$1>\n    ${snippet}`);
