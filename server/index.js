@@ -22,6 +22,7 @@ const {
   handleComments,
   handleSuggestions,
   handleRowOks,
+  handleWordMedia,
   ensureSeeded,
   loadDocument,
   publicDocument,
@@ -218,6 +219,9 @@ async function handleApi(req, res, pathname) {
         console.error(err);
       }
     }
+  } else if (req.method === 'GET' && pathname.startsWith('/api/word-media/')) {
+    const id = pathname.slice('/api/word-media/'.length);
+    response = await handleWordMedia(request, id);
   } else {
     response = Response.json(
       { error: 'Not found' },

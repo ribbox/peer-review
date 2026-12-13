@@ -348,8 +348,12 @@ function renderWordView() {
   for (const para of paragraphs) {
     const block = document.createElement('div');
     block.className = 'word-para';
+    if (para.type && para.type !== 'paragraph') {
+      block.classList.add(`word-type-${para.type}`);
+    }
     block.dataset.index = String(para.index);
     block.dataset.id = para.id;
+    if (para.type) block.dataset.type = para.type;
     if (
       state.selection &&
       state.selection.scope === 'paragraph' &&

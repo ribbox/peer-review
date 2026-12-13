@@ -1,20 +1,25 @@
 'use strict';
 
 /**
- * Paragraph-anchored .docx parse for Option A peer review.
- * Uses JSZip (already vendored via ExcelJS) + a small OOXML walk — no CDN.
+ * Paragraph-anchored .docx parse for peer review.
+ * Extracts paragraphs, tables, and pictures (via relationship media parts).
+ * Uses JSZip (vendored) + a small OOXML walk — no CDN.
  */
 
 const crypto = require('crypto');
+const path = require('path');
 const JSZip = require('jszip');
 const { assertSafeZipBuffer } = require('./zip-guard');
 
-/** Sheet name used to store Word paragraph anchors in comments/suggestions/oks. */
+/** Sheet name used to store Word block anchors in comments/suggestions/oks. */
 const WORD_SHEET = 'Document';
 
 const MAX_UNCOMPRESSED_BYTES = 40 * 1024 * 1024;
-const MAX_PARAGRAPHS = 8_000;
+const MAX_BLOCKS = 8_000;
 const MAX_PARAGRAPH_CHARS = 8_000;
+const MAX_IMAGES = 80;
+const MAX_IMAGE_BYTES = 2_500_000;
+const MAX_TABLE_CELLS = 5_000;
 
 const HEADING_LEVELS = {
   Title: 0,
@@ -32,12 +37,36 @@ const HEADING_LEVELS = {
   Heading6: 6,
 };
 
+const IMAGE_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+};
+
+/** @type {Map<string, { mime: string, buffer: Buffer }>} */
+const mediaStore =
+  globalThis.__peerReviewWordMedia ||
+  (globalThis.__peerReviewWordMedia = new Map());
+
+function clearWordMedia() {
+  mediaStore.clear();
+}
+
+function getWordMedia(id) {
+  return mediaStore.get(String(id || '')) || null;
+}
+
 function assertSafeDocxBuffer(buffer) {
   try {
     assertSafeZipBuffer(buffer, MAX_UNCOMPRESSED_BYTES);
   } catch (err) {
     if (err && typeof err.message === 'string') {
-      err.message = err.message.replace(/\.xlsx/gi, '.docx').replace(/Workbook/g, 'Document');
+      err.message = err.message
+        .replace(/\.xlsx/gi, '.docx')
+        .replace(/Workbook/g, 'Document');
     }
     throw err;
   }
@@ -59,7 +88,7 @@ function normalizeText(text) {
     .trim();
 }
 
-function paragraphId(index, text) {
+function blockId(index, text) {
   const hash = crypto
     .createHash('sha1')
     .update(normalizeText(text))
@@ -87,73 +116,334 @@ function escapeHtml(text) {
 }
 
 /**
- * Extract paragraphs from word/document.xml body.
- * @returns {{ paragraphs: Array<{ id: string, index: number, text: string, headingLevel: number|null, html: string }> }}
+ * Find end index (exclusive) of an element starting at `start` (`<w:name ...>`).
  */
-function paragraphsFromDocumentXml(xml) {
+function findElementEnd(xml, start, localName) {
+  const openRe = new RegExp(`<w:${localName}(\\s[^>]*)?>`, 'iy');
+  const closeTag = `</w:${localName}>`;
+  openRe.lastIndex = start;
+  const open = openRe.exec(xml);
+  if (!open || open.index !== start) {
+    // self-check failed — try simple
+    const gt = xml.indexOf('>', start);
+    if (gt === -1) return xml.length;
+    if (xml[gt - 1] === '/') return gt + 1;
+  }
+  const firstGt = xml.indexOf('>', start);
+  if (firstGt === -1) return xml.length;
+  if (xml[firstGt - 1] === '/') return firstGt + 1;
+
+  let depth = 1;
+  let i = firstGt + 1;
+  const openToken = `<w:${localName}`;
+  while (i < xml.length && depth > 0) {
+    const nextOpen = xml.indexOf(openToken, i);
+    const nextClose = xml.indexOf(closeTag, i);
+    if (nextClose === -1) return xml.length;
+    if (nextOpen !== -1 && nextOpen < nextClose) {
+      const after = nextOpen + openToken.length;
+      const ch = xml[after];
+      if (ch === '>' || ch === '/' || /\s/.test(ch || '')) {
+        const gt = xml.indexOf('>', nextOpen);
+        if (gt !== -1 && xml[gt - 1] === '/') {
+          i = gt + 1;
+          continue;
+        }
+        depth += 1;
+        i = (gt === -1 ? nextOpen + openToken.length : gt + 1);
+        continue;
+      }
+      i = after;
+      continue;
+    }
+    depth -= 1;
+    i = nextClose + closeTag.length;
+    if (depth === 0) return i;
+  }
+  return xml.length;
+}
+
+function extractTopLevelBlocks(bodyXml) {
+  const blocks = [];
+  let i = 0;
+  while (i < bodyXml.length) {
+    const tblAt = bodyXml.indexOf('<w:tbl', i);
+    const pAt = bodyXml.indexOf('<w:p', i);
+    let next = -1;
+    let kind = null;
+    if (tblAt === -1 && pAt === -1) break;
+    if (tblAt === -1 || (pAt !== -1 && pAt < tblAt)) {
+      // ensure real w:p tag not w:pPr / w:pStyle etc.
+      const after = bodyXml.slice(pAt, pAt + 8);
+      if (/^<w:p(\s|>|\/)/.test(after)) {
+        next = pAt;
+        kind = 'paragraph';
+      } else {
+        i = pAt + 4;
+        continue;
+      }
+    } else {
+      const after = bodyXml.slice(tblAt, tblAt + 10);
+      if (/^<w:tbl(\s|>|\/)/.test(after)) {
+        next = tblAt;
+        kind = 'table';
+      } else {
+        i = tblAt + 6;
+        continue;
+      }
+    }
+    // Skip if this w:p is not top-level (inside a table we already passed).
+    // Because we consume tables wholly first when tbl comes first, nested ps are skipped.
+    const end = findElementEnd(bodyXml, next, kind === 'table' ? 'tbl' : 'p');
+    blocks.push({ kind, xml: bodyXml.slice(next, end) });
+    i = end;
+  }
+  return blocks;
+}
+
+function textFromRuns(xmlFragment) {
+  let raw = '';
+  const withBreaks = String(xmlFragment || '')
+    .replace(/<w:tab\b[^>]*\/>/gi, '\t')
+    .replace(/<w:br\b[^>]*\/>/gi, '\n');
+  const textRe = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>/gi;
+  let tm;
+  while ((tm = textRe.exec(withBreaks))) {
+    raw += decodeXmlEntities(tm[1]);
+  }
+  return raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+function parseRelationships(relsXml) {
+  /** @type {Map<string, string>} */
+  const map = new Map();
+  if (!relsXml) return map;
+  const re =
+    /<Relationship\b[^>]*\bId="([^"]+)"[^>]*\bTarget="([^"]+)"[^>]*\/?>/gi;
+  let m;
+  while ((m = re.exec(relsXml))) {
+    map.set(m[1], m[2].replace(/\\/g, '/'));
+  }
+  // Target-first attribute order
+  const re2 =
+    /<Relationship\b[^>]*\bTarget="([^"]+)"[^>]*\bId="([^"]+)"[^>]*\/?>/gi;
+  while ((m = re2.exec(relsXml))) {
+    if (!map.has(m[2])) map.set(m[2], m[1].replace(/\\/g, '/'));
+  }
+  return map;
+}
+
+function resolveMediaPath(target) {
+  let t = String(target || '');
+  if (t.startsWith('/')) t = t.slice(1);
+  if (t.startsWith('word/')) return t;
+  return path.posix.normalize(`word/${t}`);
+}
+
+function mimeForMediaPath(mediaPath) {
+  const ext = path.posix.extname(mediaPath).toLowerCase();
+  return IMAGE_MIME[ext] || null;
+}
+
+/**
+ * @param {string} fragmentXml
+ * @param {Map<string, string>} rels
+ * @param {import('jszip')} zip
+ * @param {{ count: number }} imageCounter
+ */
+async function imagesHtmlFromFragment(fragmentXml, rels, zip, imageCounter) {
+  const parts = [];
+  const embedRe =
+    /(?:r:embed|r:link)=["'](rId[^"']+)["']/gi;
+  const seen = new Set();
+  let m;
+  while ((m = embedRe.exec(fragmentXml))) {
+    const rid = m[1];
+    if (seen.has(rid)) continue;
+    seen.add(rid);
+    const target = rels.get(rid);
+    if (!target) continue;
+    if (/^https?:/i.test(target) || target.startsWith('#')) continue;
+    const mediaPath = resolveMediaPath(target);
+    const mime = mimeForMediaPath(mediaPath);
+    if (!mime) {
+      parts.push(
+        `<div class="word-image-fallback">Unsupported image (${escapeHtml(
+          path.posix.basename(mediaPath)
+        )})</div>`
+      );
+      continue;
+    }
+    if (imageCounter.count >= MAX_IMAGES) {
+      parts.push(`<div class="word-image-fallback">Image omitted (limit)</div>`);
+      continue;
+    }
+    const file =
+      zip.file(mediaPath) ||
+      zip.file(mediaPath.replace(/^word\//, '')) ||
+      zip.file(`/${mediaPath}`);
+    if (!file) {
+      parts.push(`<div class="word-image-fallback">Missing image</div>`);
+      continue;
+    }
+    let buf = Buffer.from(await file.async('nodebuffer'));
+    if (buf.length > MAX_IMAGE_BYTES) {
+      parts.push(
+        `<div class="word-image-fallback">Image too large to preview</div>`
+      );
+      continue;
+    }
+    imageCounter.count += 1;
+    const id = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 20);
+    mediaStore.set(id, { mime, buffer: buf });
+    parts.push(
+      `<figure class="word-figure"><img src="api/word-media/${id}" alt="" loading="lazy" /></figure>`
+    );
+  }
+  return parts.join('');
+}
+
+async function blockFromParagraph(pXml, index, rels, zip, imageCounter) {
+  const styleMatch =
+    /<w:pStyle\b[^>]*\bw:val="([^"]+)"/i.exec(pXml) ||
+    /<w:pStyle\b[^>]*\bw:val='([^']+)'/i.exec(pXml);
+  const headingLevel = headingLevelFromStyle(styleMatch && styleMatch[1]);
+  let text = textFromRuns(pXml);
+  if (text.length > MAX_PARAGRAPH_CHARS) text = text.slice(0, MAX_PARAGRAPH_CHARS);
+  const imagesHtml = await imagesHtmlFromFragment(pXml, rels, zip, imageCounter);
+  const hasDrawing = /<w:drawing\b|<w:pict\b|<v:imagedata\b/i.test(pXml);
+
+  if (!text && !imagesHtml && !hasDrawing && !/<w:pPr\b/i.test(pXml)) {
+    return null;
+  }
+
+  const tag =
+    headingLevel === 0
+      ? 'h1'
+      : headingLevel >= 1 && headingLevel <= 6
+        ? `h${headingLevel}`
+        : 'p';
+
+  let html;
+  if (text && imagesHtml) {
+    html = `<${tag}>${escapeHtml(text).replace(/\n/g, '<br>')}</${tag}>${imagesHtml}`;
+  } else if (imagesHtml && !text) {
+    html = imagesHtml;
+  } else if (text) {
+    html = `<${tag}>${escapeHtml(text).replace(/\n/g, '<br>')}</${tag}>`;
+  } else {
+    html = `<${tag} class="empty-para">\u00a0</${tag}>`;
+  }
+
+  const type = imagesHtml && !text ? 'image' : 'paragraph';
+  const id = blockId(index, text || imagesHtml || `empty-${index}`);
+  return {
+    id,
+    index,
+    type,
+    text,
+    headingLevel,
+    html,
+  };
+}
+
+async function blockFromTable(tblXml, index, rels, zip, imageCounter) {
+  const rows = [];
+  let cellCount = 0;
+  let rowXmlStart = 0;
+  while (true) {
+    const rAt = tblXml.indexOf('<w:tr', rowXmlStart);
+    if (rAt === -1) break;
+    if (!/^<w:tr(\s|>|\/)/.test(tblXml.slice(rAt, rAt + 8))) {
+      rowXmlStart = rAt + 5;
+      continue;
+    }
+    const rEnd = findElementEnd(tblXml, rAt, 'tr');
+    const trXml = tblXml.slice(rAt, rEnd);
+    const cells = [];
+    let cStart = 0;
+    while (true) {
+      const cAt = trXml.indexOf('<w:tc', cStart);
+      if (cAt === -1) break;
+      if (!/^<w:tc(\s|>|\/)/.test(trXml.slice(cAt, cAt + 8))) {
+        cStart = cAt + 5;
+        continue;
+      }
+      const cEnd = findElementEnd(trXml, cAt, 'tc');
+      const tcXml = trXml.slice(cAt, cEnd);
+      cellCount += 1;
+      if (cellCount > MAX_TABLE_CELLS) {
+        const err = new Error(`Table is too large (max ${MAX_TABLE_CELLS} cells)`);
+        err.status = 413;
+        throw err;
+      }
+      const cellText = textFromRuns(tcXml);
+      const cellImgs = await imagesHtmlFromFragment(
+        tcXml,
+        rels,
+        zip,
+        imageCounter
+      );
+      const inner = cellText
+        ? `<div>${escapeHtml(cellText).replace(/\n/g, '<br>')}</div>`
+        : '';
+      cells.push(
+        `<td>${inner}${cellImgs || (inner ? '' : '&nbsp;')}</td>`
+      );
+      cStart = cEnd;
+    }
+    if (cells.length) rows.push(`<tr>${cells.join('')}</tr>`);
+    rowXmlStart = rEnd;
+  }
+
+  const plain = textFromRuns(tblXml);
+  const html = `<div class="word-table-wrap"><table class="word-table">${rows.join(
+    ''
+  )}</table></div>`;
+  return {
+    id: blockId(index, plain || `table-${index}`),
+    index,
+    type: 'table',
+    text: normalizeText(plain).slice(0, MAX_PARAGRAPH_CHARS),
+    headingLevel: null,
+    html,
+  };
+}
+
+/**
+ * @returns {Promise<{ paragraphs: Array<object> }>}
+ */
+async function blocksFromDocument(xml, relsXml, zip) {
   const bodyMatch = /<w:body\b[^>]*>([\s\S]*?)<\/w:body>/i.exec(xml);
   const body = bodyMatch ? bodyMatch[1] : xml;
-  // Split on paragraph starts; ignore nested complexity (text boxes etc.).
-  const parts = body.split(/<w:p\b[^>]*>/i);
+  const rels = parseRelationships(relsXml);
+  const top = extractTopLevelBlocks(body);
   const paragraphs = [];
+  const imageCounter = { count: 0 };
   let index = 0;
 
-  for (let i = 1; i < parts.length; i++) {
-    const chunk = parts[i];
-    const end = chunk.search(/<\/w:p>/i);
-    const pXml = end === -1 ? chunk : chunk.slice(0, end);
-
-    const styleMatch =
-      /<w:pStyle\b[^>]*\bw:val="([^"]+)"/i.exec(pXml) ||
-      /<w:pStyle\b[^>]*\bw:val='([^']+)'/i.exec(pXml);
-    const headingLevel = headingLevelFromStyle(styleMatch && styleMatch[1]);
-
-    // Soft line breaks → space; preserve runs order.
-    let raw = '';
-    const withBreaks = pXml.replace(/<w:br\b[^>]*?\/>/gi, '\n');
-    const textRe = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>/gi;
-    let tm;
-    while ((tm = textRe.exec(withBreaks))) {
-      raw += decodeXmlEntities(tm[1]);
-    }
-    // Empty paragraphs still get a slot so numbering stays stable for the file.
-    if (!raw && !/<w:drawing\b/i.test(pXml) && !/<w:tbl\b/i.test(pXml)) {
-      // keep empty paras only if they look intentional (have pPr) — skip pure empties
-      if (!/<w:pPr\b/i.test(pXml)) continue;
-    }
-
+  for (const item of top) {
     index += 1;
-    if (index > MAX_PARAGRAPHS) {
-      const err = new Error(`Too many paragraphs (max ${MAX_PARAGRAPHS})`);
+    if (index > MAX_BLOCKS) {
+      const err = new Error(`Too many document blocks (max ${MAX_BLOCKS})`);
       err.status = 413;
       throw err;
     }
-    let text = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-    if (text.length > MAX_PARAGRAPH_CHARS) {
-      text = text.slice(0, MAX_PARAGRAPH_CHARS);
+    let block;
+    if (item.kind === 'table') {
+      block = await blockFromTable(item.xml, index, rels, zip, imageCounter);
+    } else {
+      block = await blockFromParagraph(item.xml, index, rels, zip, imageCounter);
+      if (!block) {
+        index -= 1;
+        continue;
+      }
     }
-    const id = paragraphId(index, text || `empty-${index}`);
-    const tag =
-      headingLevel === 0
-        ? 'h1'
-        : headingLevel >= 1 && headingLevel <= 6
-          ? `h${headingLevel}`
-          : 'p';
-    const html = text
-      ? `<${tag}>${escapeHtml(text).replace(/\n/g, '<br>')}</${tag}>`
-      : `<${tag} class="empty-para">\u00a0</${tag}>`;
-
-    paragraphs.push({
-      id,
-      index,
-      text,
-      headingLevel,
-      html,
-    });
+    paragraphs.push(block);
   }
 
   if (!paragraphs.length) {
-    const err = new Error('No readable paragraphs found in this .docx');
+    const err = new Error('No readable content found in this .docx');
     err.status = 400;
     throw err;
   }
@@ -178,22 +468,30 @@ async function parseDocx(buffer) {
     throw err;
   }
 
-  const docFile =
-    zip.file('word/document.xml') ||
-    zip.file('/word/document.xml');
+  const docFile = zip.file('word/document.xml') || zip.file('/word/document.xml');
   if (!docFile) {
-    const err = new Error('Not a valid Word document (missing word/document.xml)');
+    const err = new Error(
+      'Not a valid Word document (missing word/document.xml)'
+    );
     err.status = 400;
     throw err;
   }
+  const relsFile =
+    zip.file('word/_rels/document.xml.rels') ||
+    zip.file('/word/_rels/document.xml.rels');
+
+  clearWordMedia();
   const xml = await docFile.async('string');
-  return paragraphsFromDocumentXml(xml);
+  const relsXml = relsFile ? await relsFile.async('string') : '';
+  return blocksFromDocument(xml, relsXml, zip);
 }
 
 module.exports = {
   WORD_SHEET,
   parseDocx,
-  paragraphId,
+  paragraphId: blockId,
   normalizeText,
   assertSafeDocxBuffer,
+  getWordMedia,
+  clearWordMedia,
 };

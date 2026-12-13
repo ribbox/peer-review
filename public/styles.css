@@ -495,6 +495,54 @@ textarea:disabled {
   color: var(--ink-soft);
 }
 
+.word-table-wrap {
+  overflow: auto;
+  margin: 4px 0;
+}
+
+.word-table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.9rem;
+  background: #fff;
+}
+
+.word-table td,
+.word-table th {
+  border: 1px solid var(--line-strong);
+  padding: 6px 8px;
+  vertical-align: top;
+}
+
+.word-figure {
+  margin: 8px 0;
+  padding: 0;
+}
+
+.word-figure img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: #fafcfd;
+}
+
+.word-image-fallback {
+  margin: 6px 0;
+  padding: 10px 12px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 6px;
+  color: var(--ink-soft);
+  font-size: 0.85rem;
+  background: #f7fafb;
+}
+
+.word-type-table .word-para-body,
+.word-type-image .word-para-body {
+  min-width: 0;
+}
+
 .grid-wrap {
   height: calc(100vh - 140px);
   min-height: 280px;
