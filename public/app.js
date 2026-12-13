@@ -1,6 +1,7 @@
 'use strict';
 
 const STORAGE_KEY = 'peer-review-display-name';
+const REVIEW_STORAGE_KEY = 'peer-review-active-review';
 /** Matches server/word.js — paragraph anchors reuse sheet+row comment storage. */
 const WORD_SHEET = 'Document';
 
@@ -15,6 +16,18 @@ function appUrl(relPath) {
 
 function appHref(relPath) {
   const u = appUrl(relPath);
+  return u.pathname + u.search + u.hash;
+}
+
+function withReviewQuery(relPath, reviewId) {
+  const u = appUrl(relPath);
+  const id = reviewId || state.reviewId;
+  if (id) u.searchParams.set('reviewId', id);
+  return u;
+}
+
+function reviewApiHref(relPath, reviewId) {
+  const u = withReviewQuery(relPath, reviewId);
   return u.pathname + u.search;
 }
 
@@ -22,6 +35,8 @@ const state = {
   name: localStorage.getItem(STORAGE_KEY) || '',
   /** When true (Grok Build / Cursor hosting), display names are claimed server-side. */
   authRequired: false,
+  reviewId: localStorage.getItem(REVIEW_STORAGE_KEY) || '',
+  reviews: [],
   document: null,
   activeSheet: null,
   selection: null, // { row, col, scope: 'cell'|'row'|'paragraph', paragraphId? }
@@ -71,6 +86,10 @@ const el = {
   presence: document.getElementById('presence'),
   connStatus: document.getElementById('conn-status'),
   fileInput: document.getElementById('file-input'),
+  replaceInput: document.getElementById('replace-input'),
+  replaceLabel: document.getElementById('replace-label'),
+  deleteReview: document.getElementById('delete-review'),
+  reviewSelect: document.getElementById('review-select'),
   downloadLink: document.getElementById('download-link'),
   exportMenu: document.getElementById('export-menu'),
   exportToggle: document.getElementById('export-toggle'),
@@ -180,7 +199,13 @@ function connectWs() {
     stopPolling();
     state.liveMode = 'ws';
     setConn('live', 'Live');
-    ws.send(JSON.stringify({ type: 'hello', name: state.name }));
+    ws.send(
+      JSON.stringify({
+        type: 'hello',
+        name: state.name,
+        reviewId: state.reviewId || undefined,
+      })
+    );
   });
 
   ws.addEventListener('message', (event) => {
@@ -190,19 +215,40 @@ function connectWs() {
     } catch {
       return;
     }
-    if (msg.type === 'document' && msg.document) {
+    if (msg.type === 'reviews' && Array.isArray(msg.reviews)) {
+      applyReviews(msg.reviews, { preferId: state.reviewId });
+    } else if (msg.type === 'document' && msg.document) {
+      if (
+        msg.document.reviewId &&
+        state.reviewId &&
+        msg.document.reviewId !== state.reviewId
+      ) {
+        return;
+      }
       applyDocument(msg.document);
     } else if (msg.type === 'comment' && msg.comment) {
+      if (msg.reviewId && state.reviewId && msg.reviewId !== state.reviewId) {
+        return;
+      }
       if (!state.document) return;
       state.document.comments = [...(state.document.comments || []), msg.comment];
       el.exportMenu.hidden = false;
       renderMain();
       renderComments();
     } else if (msg.type === 'suggestion' && msg.document) {
+      if (msg.reviewId && state.reviewId && msg.reviewId !== state.reviewId) {
+        return;
+      }
       applyDocument(msg.document);
     } else if (msg.type === 'rowOk' && msg.document) {
+      if (msg.reviewId && state.reviewId && msg.reviewId !== state.reviewId) {
+        return;
+      }
       applyDocument(msg.document);
     } else if (msg.type === 'presence') {
+      if (msg.reviewId && state.reviewId && msg.reviewId !== state.reviewId) {
+        return;
+      }
       const names = (msg.reviewers || []).filter(Boolean);
       el.presence.textContent = names.length
         ? `${names.length} online: ${names.join(', ')}`
@@ -231,18 +277,130 @@ function connectWs() {
   });
 }
 
+function renderReviewSelect() {
+  if (!el.reviewSelect) return;
+  const reviews = state.reviews || [];
+  el.reviewSelect.innerHTML = '';
+  if (!reviews.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = 'No reviews yet';
+    el.reviewSelect.appendChild(opt);
+  } else {
+    for (const r of reviews) {
+      const opt = document.createElement('option');
+      opt.value = r.id;
+      const label = r.title || r.filename || r.id;
+      opt.textContent = `${label}${r.kind === 'word' ? ' (Word)' : ''}`;
+      el.reviewSelect.appendChild(opt);
+    }
+  }
+  el.reviewSelect.value = state.reviewId || '';
+  const hasActive = Boolean(state.reviewId);
+  if (el.replaceLabel) el.replaceLabel.hidden = !hasActive;
+  if (el.deleteReview) el.deleteReview.hidden = !hasActive;
+  updateActionLinks();
+}
+
+function applyReviews(reviews, opts) {
+  state.reviews = Array.isArray(reviews) ? reviews : [];
+  const prefer =
+    (opts && opts.preferId) ||
+    state.reviewId ||
+    localStorage.getItem(REVIEW_STORAGE_KEY) ||
+    '';
+  let next = prefer;
+  if (next && !state.reviews.some((r) => r.id === next)) next = '';
+  if (!next && state.reviews.length === 1) next = state.reviews[0].id;
+  if (!next && state.reviews.length) next = state.reviews[0].id;
+  const changed = next !== state.reviewId;
+  state.reviewId = next || '';
+  if (state.reviewId) {
+    localStorage.setItem(REVIEW_STORAGE_KEY, state.reviewId);
+  } else {
+    localStorage.removeItem(REVIEW_STORAGE_KEY);
+  }
+  renderReviewSelect();
+  if (changed && state.reviewId) {
+    joinReviewRoom(state.reviewId);
+  }
+}
+
+function joinReviewRoom(reviewId) {
+  if (
+    state.ws &&
+    state.ws.readyState === WebSocket.OPEN &&
+    reviewId
+  ) {
+    state.ws.send(JSON.stringify({ type: 'join', reviewId }));
+  }
+}
+
+async function selectReview(reviewId) {
+  if (!reviewId || reviewId === state.reviewId) return;
+  state.reviewId = reviewId;
+  localStorage.setItem(REVIEW_STORAGE_KEY, reviewId);
+  state.selection = null;
+  renderReviewSelect();
+  joinReviewRoom(reviewId);
+  await refreshDocument();
+}
+
 async function refreshDocument() {
   try {
-    const res = await fetch(appUrl('api/document'), { cache: 'no-store' });
+    const path = state.reviewId
+      ? `api/document?reviewId=${encodeURIComponent(state.reviewId)}`
+      : 'api/document';
+    const res = await fetch(appUrl(path), { cache: 'no-store' });
     const doc = await readJsonResponse(res);
+    if (Array.isArray(doc.reviews)) {
+      applyReviews(doc.reviews, {
+        preferId: doc.reviewId || state.reviewId,
+      });
+    }
+    if (doc.reviewId) {
+      state.reviewId = doc.reviewId;
+      localStorage.setItem(REVIEW_STORAGE_KEY, doc.reviewId);
+    }
     applyDocument(doc);
   } catch (err) {
     console.error(err);
   }
 }
 
+function updateActionLinks() {
+  const id = state.reviewId;
+  if (el.downloadLink) {
+    el.downloadLink.href = id
+      ? reviewApiHref('api/download', id)
+      : appHref('api/download');
+  }
+  const exportJson = el.exportDropdown?.querySelector('a[download$=".json"]');
+  const exportXlsx = el.exportDropdown?.querySelector('a[download$=".xlsx"]');
+  if (exportJson) {
+    exportJson.href = id
+      ? reviewApiHref('api/export?format=json', id)
+      : appHref('api/export?format=json');
+  }
+  if (exportXlsx) {
+    exportXlsx.href = id
+      ? reviewApiHref('api/export?format=xlsx', id)
+      : appHref('api/export?format=xlsx');
+  }
+}
+
 function applyDocument(doc) {
   state.document = doc;
+  if (doc.reviewId) {
+    state.reviewId = doc.reviewId;
+    localStorage.setItem(REVIEW_STORAGE_KEY, doc.reviewId);
+  }
+  if (Array.isArray(doc.reviews)) {
+    state.reviews = doc.reviews;
+    renderReviewSelect();
+  } else {
+    updateActionLinks();
+  }
   seedReviewerColorsFromDocument();
   if (doc.hasDocument && doc.kind === 'word') {
     state.activeSheet = WORD_SHEET;
@@ -262,9 +420,14 @@ function applyDocument(doc) {
     state.selection = null;
   }
   el.docTitle.textContent = doc.hasDocument
-    ? doc.filename || (doc.kind === 'word' ? 'Document' : 'Workbook')
-    : 'No document';
+    ? doc.title ||
+      doc.filename ||
+      (doc.kind === 'word' ? 'Document' : 'Workbook')
+    : state.reviews.length
+      ? 'Select a review'
+      : 'No document';
   el.downloadLink.hidden = !doc.hasDocument;
+  updateActionLinks();
   el.exportMenu.hidden = !(
     doc.comments?.length ||
     doc.suggestions?.length ||
@@ -940,6 +1103,7 @@ el.commentSubmit.addEventListener('click', async () => {
     col: scope === 'cell' ? sel.col : null,
     category: selectedCategory(),
     text,
+    reviewId: state.reviewId,
   };
   if (word && sel.paragraphId) payload.paragraphId = sel.paragraphId;
 
@@ -990,6 +1154,7 @@ el.suggestionSubmit.addEventListener('click', async () => {
         sheet: isWordDoc() ? WORD_SHEET : sheet.name,
         row: sel.row,
         text,
+        reviewId: state.reviewId,
         ...(sel.paragraphId ? { paragraphId: sel.paragraphId } : {}),
       }),
     });
@@ -1030,6 +1195,7 @@ el.rowOkCheck.addEventListener('change', async () => {
         sheet: isWordDoc() ? WORD_SHEET : sheet.name,
         row: sel.row,
         ok: wantOk,
+        reviewId: state.reviewId,
       }),
     });
     const body = await readJsonResponse(res);
@@ -1070,29 +1236,93 @@ el.exportDropdown.addEventListener('click', (e) => {
   e.stopPropagation();
 });
 
-el.fileInput.addEventListener('change', async () => {
-  const file = el.fileInput.files && el.fileInput.files[0];
-  el.fileInput.value = '';
+async function uploadDocument(file, { replace } = {}) {
   if (!file) return;
   if (!/\.(xlsx|docx)$/i.test(file.name)) {
     alert('Please upload an .xlsx or .docx file.');
     return;
   }
+  if (replace && !state.reviewId) {
+    alert('Select a review before replacing its document.');
+    return;
+  }
   const form = new FormData();
   form.append('file', file, file.name);
+  const url = replace
+    ? withReviewQuery('api/upload', state.reviewId)
+    : appUrl('api/upload');
   try {
-    const res = await fetch(appUrl('api/upload'), { method: 'POST', body: form });
+    const res = await fetch(url, { method: 'POST', body: form });
     const doc = await readJsonResponse(res);
     if (!res.ok) {
       alert(doc.error || 'Upload failed');
       return;
     }
     state.selection = null;
+    if (Array.isArray(doc.reviews)) {
+      applyReviews(doc.reviews, { preferId: doc.reviewId });
+    }
+    if (doc.reviewId) {
+      state.reviewId = doc.reviewId;
+      localStorage.setItem(REVIEW_STORAGE_KEY, doc.reviewId);
+      joinReviewRoom(doc.reviewId);
+    }
     applyDocument(doc);
   } catch (err) {
     alert('Upload failed: ' + (err.message || String(err)));
   }
+}
+
+el.fileInput.addEventListener('change', async () => {
+  const file = el.fileInput.files && el.fileInput.files[0];
+  el.fileInput.value = '';
+  await uploadDocument(file, { replace: false });
 });
+
+if (el.replaceInput) {
+  el.replaceInput.addEventListener('change', async () => {
+    const file = el.replaceInput.files && el.replaceInput.files[0];
+    el.replaceInput.value = '';
+    await uploadDocument(file, { replace: true });
+  });
+}
+
+if (el.reviewSelect) {
+  el.reviewSelect.addEventListener('change', async () => {
+    const id = el.reviewSelect.value;
+    if (!id) return;
+    await selectReview(id);
+  });
+}
+
+if (el.deleteReview) {
+  el.deleteReview.addEventListener('click', async () => {
+    if (!state.reviewId) return;
+    const current =
+      state.reviews.find((r) => r.id === state.reviewId) || null;
+    const label = current?.title || current?.filename || 'this review';
+    if (!confirm(`Delete review “${label}”? Comments for it are removed.`)) {
+      return;
+    }
+    try {
+      const res = await fetch(appUrl(`api/reviews/${state.reviewId}`), {
+        method: 'DELETE',
+      });
+      const body = await readJsonResponse(res);
+      if (!res.ok) {
+        alert(body.error || 'Could not delete review');
+        return;
+      }
+      state.selection = null;
+      state.reviewId = '';
+      localStorage.removeItem(REVIEW_STORAGE_KEY);
+      applyReviews(body.reviews || [], { preferId: '' });
+      await refreshDocument();
+    } catch (err) {
+      alert(err.message || 'Could not delete review');
+    }
+  });
+}
 
 // Boot: self-host uses typed name only; Cursor hosting re-claims against identity.
 (async function boot() {
@@ -1106,12 +1336,7 @@ el.fileInput.addEventListener('change', async () => {
     state.authRequired = false;
   }
 
-  // Keep download/export hrefs aligned with <base href> / subpath deploys.
-  if (el.downloadLink) el.downloadLink.href = appHref('api/download');
-  const exportJson = el.exportDropdown?.querySelector('a[download$=".json"]');
-  const exportXlsx = el.exportDropdown?.querySelector('a[download$=".xlsx"]');
-  if (exportJson) exportJson.href = appHref('api/export?format=json');
-  if (exportXlsx) exportXlsx.href = appHref('api/export?format=xlsx');
+  updateActionLinks();
 
   if (!state.name) {
     showGate();

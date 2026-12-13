@@ -12,6 +12,8 @@ const { WebSocketServer } = require('ws');
 const store = require('./store');
 const {
   handleMe,
+  handleReviewsList,
+  handleReviewDelete,
   handleDocumentGet,
   handleDownload,
   handleExport,
@@ -52,7 +54,7 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-/** @type {Map<import('ws').WebSocket, { name?: string, sub?: string }>} */
+/** @type {Map<import('ws').WebSocket, { name?: string, sub?: string, reviewId?: string }>} */
 const clients = new Map();
 
 function isSelfHostOpen() {
@@ -108,11 +110,25 @@ function serveStatic(req, res, urlPath) {
   });
 }
 
-function broadcast(message, except) {
+function broadcast(message, except, reviewId) {
   const raw = JSON.stringify(message);
-  for (const [ws] of clients) {
-    if (ws !== except && ws.readyState === 1) ws.send(raw);
+  const scope = reviewId ? String(reviewId) : null;
+  for (const [ws, meta] of clients) {
+    if (ws === except || ws.readyState !== 1) continue;
+    if (scope && meta.reviewId && meta.reviewId !== scope) continue;
+    ws.send(raw);
   }
+}
+
+function presenceFor(reviewId) {
+  const names = [];
+  for (const meta of clients.values()) {
+    if (!meta.name) continue;
+    if (reviewId && meta.reviewId && meta.reviewId !== reviewId) continue;
+    if (reviewId && !meta.reviewId) continue;
+    names.push(meta.name);
+  }
+  return names;
 }
 
 async function nodeReqToWebRequest(req) {
@@ -149,6 +165,23 @@ async function handleApi(req, res, pathname) {
   let response;
   if (req.method === 'GET' && pathname === '/api/me') {
     response = await handleMe(request);
+  } else if (req.method === 'GET' && pathname === '/api/reviews') {
+    response = await handleReviewsList(request);
+  } else if (req.method === 'DELETE' && pathname.startsWith('/api/reviews/')) {
+    const id = pathname.slice('/api/reviews/'.length);
+    response = await handleReviewDelete(request, id);
+    if (response.ok) {
+      try {
+        const body = await response.clone().json();
+        broadcast(
+          { type: 'reviews', reviews: body.reviews, deleted: body.reviewId },
+          null,
+          null
+        );
+      } catch (err) {
+        console.error(err);
+      }
+    }
   } else if (req.method === 'GET' && pathname === '/api/document') {
     response = await handleDocumentGet(request);
   } else if (req.method === 'GET' && pathname === '/api/download') {
@@ -157,11 +190,16 @@ async function handleApi(req, res, pathname) {
     response = await handleExport(request);
   } else if (req.method === 'POST' && pathname === '/api/upload') {
     response = await handleUpload(request);
-    // After successful upload, push to WS clients.
     if (response.ok) {
       try {
-        const doc = publicDocument(await loadDocument(true));
-        broadcast({ type: 'document', document: doc });
+        const body = await response.clone().json();
+        const reviewId = body.reviewId;
+        broadcast(
+          { type: 'document', document: body, reviews: body.reviews },
+          null,
+          reviewId
+        );
+        broadcast({ type: 'reviews', reviews: body.reviews }, null, null);
       } catch (err) {
         console.error(err);
       }
@@ -174,8 +212,12 @@ async function handleApi(req, res, pathname) {
     response = await handleClearReview(request);
     if (response.ok) {
       try {
-        const doc = publicDocument(await loadDocument(true));
-        broadcast({ type: 'document', document: doc });
+        const body = await response.clone().json();
+        broadcast(
+          { type: 'document', document: body },
+          null,
+          body.reviewId || null
+        );
       } catch (err) {
         console.error(err);
       }
@@ -185,7 +227,11 @@ async function handleApi(req, res, pathname) {
     if (response.ok) {
       try {
         const comment = await response.clone().json();
-        broadcast({ type: 'comment', comment });
+        broadcast(
+          { type: 'comment', comment, reviewId: comment.reviewId },
+          null,
+          comment.reviewId
+        );
       } catch (err) {
         console.error(err);
       }
@@ -195,11 +241,16 @@ async function handleApi(req, res, pathname) {
     if (response.ok) {
       try {
         const body = await response.clone().json();
-        broadcast({
-          type: 'suggestion',
-          suggestion: body.suggestion,
-          document: body.document,
-        });
+        broadcast(
+          {
+            type: 'suggestion',
+            suggestion: body.suggestion,
+            document: body.document,
+            reviewId: body.reviewId,
+          },
+          null,
+          body.reviewId
+        );
       } catch (err) {
         console.error(err);
       }
@@ -209,12 +260,17 @@ async function handleApi(req, res, pathname) {
     if (response.ok) {
       try {
         const body = await response.clone().json();
-        broadcast({
-          type: 'rowOk',
-          ok: body.ok,
-          rowOk: body.rowOk,
-          document: body.document,
-        });
+        broadcast(
+          {
+            type: 'rowOk',
+            ok: body.ok,
+            rowOk: body.rowOk,
+            document: body.document,
+            reviewId: body.reviewId,
+          },
+          null,
+          body.reviewId
+        );
       } catch (err) {
         console.error(err);
       }
@@ -288,17 +344,15 @@ wss.on('connection', (ws, req) => {
   const identity = req && req.peerIdentity;
   clients.set(ws, {
     name: undefined,
+    reviewId: undefined,
     sub: identity && identity.sub ? identity.sub : undefined,
   });
-  loadDocument()
-    .then((document) => {
+
+  store
+    .listReviews()
+    .then((reviews) => {
       if (ws.readyState === 1) {
-        ws.send(
-          JSON.stringify({
-            type: 'document',
-            document: publicDocument(document),
-          })
-        );
+        ws.send(JSON.stringify({ type: 'reviews', reviews }));
       }
     })
     .catch((err) => console.error(err));
@@ -323,14 +377,75 @@ wss.on('connection', (ws, req) => {
       );
       if (msg.type === 'hello' && typeof msg.name === 'string') {
         const prev = clients.get(ws) || {};
+        const reviewId =
+          typeof msg.reviewId === 'string' && msg.reviewId.trim()
+            ? msg.reviewId.trim()
+            : prev.reviewId;
         clients.set(ws, {
           ...prev,
           name: String(msg.name).trim().slice(0, 80),
+          reviewId,
         });
-        broadcast({
-          type: 'presence',
-          reviewers: [...clients.values()].map((c) => c.name).filter(Boolean),
-        });
+        if (reviewId) {
+          loadDocument(reviewId)
+            .then((document) => {
+              if (ws.readyState === 1) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'document',
+                    document: publicDocument(document),
+                  })
+                );
+              }
+            })
+            .catch((err) => console.error(err));
+          broadcast(
+            {
+              type: 'presence',
+              reviewId,
+              reviewers: presenceFor(reviewId),
+            },
+            null,
+            reviewId
+          );
+        }
+      } else if (msg.type === 'join' && typeof msg.reviewId === 'string') {
+        const prev = clients.get(ws) || {};
+        const reviewId = String(msg.reviewId).trim();
+        const prevReview = prev.reviewId;
+        clients.set(ws, { ...prev, reviewId });
+        if (prevReview && prevReview !== reviewId) {
+          broadcast(
+            {
+              type: 'presence',
+              reviewId: prevReview,
+              reviewers: presenceFor(prevReview),
+            },
+            null,
+            prevReview
+          );
+        }
+        loadDocument(reviewId)
+          .then((document) => {
+            if (ws.readyState === 1) {
+              ws.send(
+                JSON.stringify({
+                  type: 'document',
+                  document: publicDocument(document),
+                })
+              );
+            }
+          })
+          .catch((err) => console.error(err));
+        broadcast(
+          {
+            type: 'presence',
+            reviewId,
+            reviewers: presenceFor(reviewId),
+          },
+          null,
+          reviewId
+        );
       }
     } catch {
       // ignore malformed
@@ -338,17 +453,24 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
+    const prev = clients.get(ws);
     clients.delete(ws);
-    broadcast({
-      type: 'presence',
-      reviewers: [...clients.values()].map((c) => c.name).filter(Boolean),
-    });
+    if (prev && prev.reviewId) {
+      broadcast(
+        {
+          type: 'presence',
+          reviewId: prev.reviewId,
+          reviewers: presenceFor(prev.reviewId),
+        },
+        null,
+        prev.reviewId
+      );
+    }
   });
 });
 
 async function main() {
   await ensureSeeded();
-  await loadDocument(true);
   server.listen(PORT, HOST, () => {
     const publicPath = PUBLIC_BASE_PATH || '';
     console.log(

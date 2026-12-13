@@ -78,13 +78,13 @@ Corporate self-host keeps `npm start` (Node HTTP + WebSocket, file-backed `data/
 ## How it works
 
 1. Enter a **display name** (stored in the browser for convenience).
-2. **Upload** a `.xlsx` or `.docx` (spreadsheet sample is seeded on first start). Sheets appear as tabs for workbooks; Word opens a read-only reading view with an outline (paragraphs, **tables**, and **pictures**). List / outline numbers from the Word file are restored in the reading view and outline pane.
-3. Click a **cell**, **row**, or **paragraph** to select. Post a **comment** and pick a category: **`@min`** (minor), **`@maj`** (major), or **`@cmt`** (comment). Everyone connected sees category + text over WebSockets.
-4. Tick **This line/paragraph is OK** — each reviewer has their own tick; several people can OK the same place. Coloured ✓ marks show on the row number or paragraph gutter.
-5. Add a **suggestion** — for spreadsheets it lands in the **Suggestions** column; for Word it appears under the paragraph as a proposed rewrite.
-6. Workbook bytes, comments, suggestions, and row OK marks persist under `data/` on the server so all reviewers share one document.
-7. **Download** exports the current grid (including the suggestions column).
-8. **Export review** downloads comments with suggestions nested under each comment (same sheet + row), plus a **Row OK** list (JSON field / Excel sheet), as JSON or Excel.
+2. **New review** uploads a `.xlsx` or `.docx` into its own review session (spreadsheet sample is seeded on first self-host start). Run several reviews in parallel and switch them from the top-bar list. **Replace** swaps the file in the active review; **Delete** removes that review.
+3. Sheets appear as tabs for workbooks; Word opens a read-only reading view with an outline (paragraphs, **tables**, **pictures**, and list/outline numbers).
+4. Click a **cell**, **row**, or **paragraph** to select. Post a **comment** and pick a category: **`@min`** (minor), **`@maj`** (major), or **`@cmt`** (comment). Everyone on that review sees updates over WebSockets.
+5. Tick **This line/paragraph is OK** — each reviewer has their own tick; several people can OK the same place. Coloured ✓ marks show on the row number or paragraph gutter.
+6. Add a **suggestion** — for spreadsheets it lands in the **Suggestions** column; for Word it appears under the paragraph as a proposed rewrite.
+7. Each review’s bytes, comments, suggestions, and row OK marks persist under `data/reviews/` (or the `reviews` table when using a database).
+8. **Download** / **Export review** apply to the **active** review only.
 
 ## Exporting comments & suggestions
 
@@ -117,16 +117,18 @@ Excel: one row per comment; if several suggestions share the row, extra rows rep
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | `/api/document` | Current workbook model + comments + suggestions |
-| POST | `/api/upload` | Multipart `.xlsx` or `.docx` upload (`file` field); clears review data |
+| GET | `/api/reviews` | List concurrent reviews |
+| DELETE | `/api/reviews/:id` | Delete a review (hosted: owner-only) |
+| GET | `/api/document?reviewId=` | Document model + comments for one review |
+| POST | `/api/upload` | Multipart `.xlsx`/`.docx` — creates a **new** review (or `?reviewId=` to replace) |
 | POST | `/api/release-upload` | Disabled on hosted (ownership is not transferable) |
-| POST | `/api/clear-review` | Clear comments/suggestions (hosted: owner-only) |
-| POST | `/api/comments` | Add a cell/row comment (`category`: `min` / `maj` / `cmt`) |
+| POST | `/api/clear-review` | Clear comments/suggestions for a review (hosted: owner-only) |
+| POST | `/api/comments` | Add a cell/row comment (`reviewId`, `category`: `min` / `maj` / `cmt`) |
 | POST | `/api/suggestions` | Add/replace a row suggestion for the author |
 | POST | `/api/oks` | Toggle this reviewer’s OK for a sheet row (`ok`: true/false) |
-| GET | `/api/download` | Download workbook with suggestions column (rate-limited) |
-| GET | `/api/export?format=json\|xlsx` | Export comments with nested suggestions (rate-limited) |
-| WS | `/ws` | Live document / comment / suggestion / row OK / presence |
+| GET | `/api/download?reviewId=` | Download workbook with suggestions column (rate-limited) |
+| GET | `/api/export?format=json\|xlsx&reviewId=` | Export comments with nested suggestions (rate-limited) |
+| WS | `/ws` | Live document / comment / suggestion / row OK / presence (per `reviewId` room) |
 
 ## Hosting modes
 
@@ -140,8 +142,9 @@ On hosted apps there is no seeded sample (empty until someone uploads). Document
 ## Notes
 
 - Access control on self-host is network reachability only.
-- Uploading a new workbook **clears** comments and suggestions (review caps reset with the document).
-- `POST /api/clear-review` clears review data without replacing the file (hosted: workbook owner only).
+- **New review** keeps other reviews intact. **Replace** on an existing review clears that review’s comments/suggestions.
+- `POST /api/clear-review` clears review data without replacing the file (hosted: review owner only).
+- Cap: 40 concurrent reviews per server.
 - WebSocket `/ws` caps concurrent connections and message size; hosted requires sign-in.
 - Download/export endpoints are rate-limited (by signed-in subject on hosted) and short-cache rebuilt workbooks.
 - Optionally write a local `sample/sample-review.xlsx` with `npm run make-sample` (runtime does not require that file).

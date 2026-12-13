@@ -41,10 +41,41 @@ const uploadBuckets = globalThis.__prUploadBuckets || (globalThis.__prUploadBuck
 /** @type {Map<string, { start: number, count: number }>} */
 const exportBuckets = globalThis.__prExportBuckets || (globalThis.__prExportBuckets = new Map());
 
-let cachedDoc = null;
-let loadPromise = null;
+/** @type {Map<string, object>} */
+const docCache =
+  globalThis.__prDocCache || (globalThis.__prDocCache = new Map());
+/** @type {Map<string, Promise<object>>} */
+const loadPromises =
+  globalThis.__prLoadPromises || (globalThis.__prLoadPromises = new Map());
 let identityMod = null;
 let seeded = false;
+
+function requestUrl(request) {
+  return new URL(request.url, 'http://127.0.0.1');
+}
+
+function reviewIdFromRequest(request, body) {
+  const fromQuery = requestUrl(request).searchParams.get('reviewId');
+  if (fromQuery) return String(fromQuery).trim();
+  if (body && body.reviewId != null) return String(body.reviewId).trim();
+  return '';
+}
+
+function emptyDocument(reviewId, summary) {
+  return {
+    hasDocument: false,
+    reviewId: reviewId || null,
+    title: summary ? summary.title : null,
+    kind: summary ? summary.kind : 'workbook',
+    filename: null,
+    uploadedAt: null,
+    sheets: [],
+    paragraphs: [],
+    comments: [],
+    suggestions: [],
+    rowOks: [],
+  };
+}
 
 const XLSX_MIME =
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -160,6 +191,11 @@ function publicDocument(doc) {
   };
 }
 
+function invalidateDoc(reviewId) {
+  if (reviewId) docCache.delete(String(reviewId));
+  else docCache.clear();
+}
+
 function authorFromBody(body) {
   const author = String(body.author || '').trim().slice(0, 80);
   if (!author) {
@@ -174,67 +210,83 @@ function newId() {
   return crypto.randomBytes(8).toString('hex');
 }
 
-async function assertHostedOwner(identity, actionLabel) {
-  const meta = await store.loadMeta();
-  if (!meta.uploaderSub) {
+async function assertHostedOwner(identity, reviewId, actionLabel) {
+  const summary = await store.getReviewSummary(reviewId);
+  if (!summary) {
+    const err = new Error('Review not found');
+    err.status = 404;
+    throw err;
+  }
+  if (!summary.uploaderSub) {
     const err = new Error(
       `No workbook owner is set; only the uploader can ${actionLabel}`
     );
     err.status = 403;
     throw err;
   }
-  if (meta.uploaderSub !== identity.sub) {
+  if (summary.uploaderSub !== identity.sub) {
     const err = new Error(`Only the workbook owner can ${actionLabel}`);
     err.status = 403;
     throw err;
   }
-  return meta;
+  return summary;
 }
 
-async function loadDocument(force) {
-  if (cachedDoc && !force) return cachedDoc;
-  if (loadPromise && !force) return loadPromise;
-  loadPromise = (async () => {
-    const meta = await store.loadMeta();
-    if (!(await store.hasWorkbook())) {
-      cachedDoc = {
-        hasDocument: false,
-        kind: meta.kind || 'workbook',
-        filename: null,
-        uploadedAt: null,
-        sheets: [],
-        paragraphs: [],
+/**
+ * @param {string} reviewId
+ * @param {boolean} [force]
+ */
+async function loadDocument(reviewId, force) {
+  if (!reviewId) return emptyDocument(null, null);
+  const key = String(reviewId);
+  if (!force && docCache.has(key)) return docCache.get(key);
+  if (!force && loadPromises.has(key)) return loadPromises.get(key);
+
+  const promise = (async () => {
+    const summary = await store.getReviewSummary(key);
+    if (!summary) {
+      const err = new Error('Review not found');
+      err.status = 404;
+      throw err;
+    }
+    const meta = await store.loadReviewMeta(key);
+    if (!(await store.hasReviewDocument(key))) {
+      const empty = {
+        ...emptyDocument(key, summary),
         comments: meta.comments,
         suggestions: meta.suggestions,
         rowOks: meta.rowOks,
       };
-      return cachedDoc;
+      docCache.set(key, empty);
+      return empty;
     }
-    const buffer = await store.readWorkbookBuffer();
+    const buffer = await store.readReviewBuffer(key);
     const kind =
-      meta.kind === 'word' || /\.docx$/i.test(meta.filename || '')
+      summary.kind === 'word' || /\.docx$/i.test(summary.filename || '')
         ? 'word'
         : 'workbook';
 
     if (kind === 'word') {
-      const parsed = await parseDocx(buffer);
+      const parsed = await parseDocx(buffer, { reviewId: key });
       if (!meta.sheets.length || meta.sheets[0].name !== WORD_SHEET) {
         meta.sheets = [{ name: WORD_SHEET }];
-        meta.kind = 'word';
-        await store.saveMeta(meta);
+        await store.saveReviewMeta(key, meta);
       }
-      cachedDoc = {
+      const doc = {
         hasDocument: true,
+        reviewId: key,
+        title: summary.title,
         kind: 'word',
-        filename: meta.filename,
-        uploadedAt: meta.uploadedAt,
+        filename: summary.filename,
+        uploadedAt: summary.uploadedAt,
         sheets: [{ name: WORD_SHEET }],
         paragraphs: parsed.paragraphs,
         comments: meta.comments,
         suggestions: meta.suggestions,
         rowOks: meta.rowOks,
       };
-      return cachedDoc;
+      docCache.set(key, doc);
+      return doc;
     }
 
     const parsed = await parseWorkbook(buffer);
@@ -244,26 +296,30 @@ async function loadDocument(force) {
         parsed.sheets.map((s) => s.name).join('\0')
     ) {
       meta.sheets = parsed.sheets.map((s) => ({ name: s.name }));
-      meta.kind = 'workbook';
-      await store.saveMeta(meta);
+      await store.saveReviewMeta(key, meta);
     }
-    cachedDoc = {
+    const doc = {
       hasDocument: true,
+      reviewId: key,
+      title: summary.title,
       kind: 'workbook',
-      filename: meta.filename,
-      uploadedAt: meta.uploadedAt,
+      filename: summary.filename,
+      uploadedAt: summary.uploadedAt,
       sheets: applySuggestionsToSheets(parsed.sheets, meta.suggestions),
       paragraphs: [],
       comments: meta.comments,
       suggestions: meta.suggestions,
       rowOks: meta.rowOks,
     };
-    return cachedDoc;
+    docCache.set(key, doc);
+    return doc;
   })();
+
+  loadPromises.set(key, promise);
   try {
-    return await loadPromise;
+    return await promise;
   } finally {
-    loadPromise = null;
+    loadPromises.delete(key);
   }
 }
 
@@ -273,7 +329,8 @@ async function ensureSeeded() {
   // Hosted: never seed an unowned workbook (that would let any signed-in
   // person replace it and wipe reviews). Empty state until someone uploads.
   if (isCursorHosted()) return;
-  if (await store.hasWorkbook()) return;
+  const reviews = await store.listReviews();
+  if (reviews.some((r) => r.hasDocument)) return;
   try {
     const dataPath = path.join(__dirname, '..', 'sample', 'sample-data.json');
     if (!fs.existsSync(dataPath)) return;
@@ -281,19 +338,35 @@ async function ensureSeeded() {
     const { buildFromData } = require('../scripts/make-sample');
     const buffer = await buildFromData(data);
     const parsed = await parseWorkbook(buffer);
-    await store.saveWorkbookBuffer(
+    await store.saveReviewDocument(
       buffer,
       data.filename || 'sample-review.xlsx',
       {
         kind: 'workbook',
         sheets: parsed.sheets.map((s) => ({ name: s.name })),
       },
+      null,
       null
     );
-    cachedDoc = null;
+    invalidateDoc();
   } catch (err) {
     console.warn('Sample seed skipped:', err.message || err);
   }
+}
+
+async function requireReviewId(request, body) {
+  const requested = reviewIdFromRequest(request, body);
+  const id = await store.resolveReviewId(requested || null);
+  if (!id) {
+    const err = new Error(
+      requested
+        ? 'Review not found'
+        : 'reviewId is required when multiple reviews exist'
+    );
+    err.status = requested ? 404 : 400;
+    throw err;
+  }
+  return id;
 }
 
 function parseMultipart(buffer, contentType) {
@@ -383,11 +456,67 @@ async function handleMe(request) {
   });
 }
 
+async function handleReviewsList(request) {
+  await ensureSeeded();
+  const access = await accessMode(request);
+  if (access.mode === 'denied') return access.response;
+  const reviews = await store.listReviews();
+  return json(200, { reviews });
+}
+
+async function handleReviewDelete(request, reviewId) {
+  await ensureSeeded();
+  try {
+    const access = await accessMode(request);
+    if (access.mode === 'denied') return access.response;
+    const id = String(reviewId || '').trim();
+    if (!id) return json(400, { error: 'reviewId is required' });
+    if (access.mode === 'identity') {
+      await assertHostedOwner(access.identity, id, 'delete this review');
+    }
+    await store.deleteReview(id);
+    invalidateDoc(id);
+    const { clearWordMedia } = require('./word');
+    clearWordMedia(id);
+    return json(200, { deleted: true, reviewId: id, reviews: await store.listReviews() });
+  } catch (err) {
+    return json(err.status || 400, {
+      error: err.message || 'Could not delete review',
+    });
+  }
+}
+
 async function handleDocumentGet(request) {
   await ensureSeeded();
   const access = await accessMode(request);
   if (access.mode === 'denied') return access.response;
-  return json(200, publicDocument(await loadDocument()));
+  try {
+    const requested = reviewIdFromRequest(request, null);
+    const reviews = await store.listReviews();
+    if (!reviews.length) {
+      return json(200, {
+        ...emptyDocument(null, null),
+        reviews: [],
+      });
+    }
+    let id = requested;
+    if (!id) {
+      id = await store.resolveReviewId(null);
+    }
+    if (!id) {
+      return json(200, {
+        ...emptyDocument(null, null),
+        reviews,
+        needsReviewId: true,
+      });
+    }
+    const doc = publicDocument(await loadDocument(id));
+    return json(200, { ...doc, reviews });
+  } catch (err) {
+    return json(err.status || 500, {
+      error: err.message || 'Could not load document',
+    });
+  }
 }
 
 async function handleDownload(request) {
@@ -402,13 +531,14 @@ async function handleDownload(request) {
       EXPORT_RATE_MAX,
       'Too many downloads; try again shortly'
     );
-    if (!(await store.hasWorkbook())) {
+    const reviewId = await requireReviewId(request, null);
+    if (!(await store.hasReviewDocument(reviewId))) {
       return json(404, { error: 'No document uploaded' });
     }
-    const doc = await loadDocument();
+    const doc = await loadDocument(reviewId);
     const name = (doc.filename || 'workbook.xlsx').replace(/[^\w.\-]+/g, '_');
     if (doc.kind === 'word') {
-      const raw = await store.readWorkbookBuffer();
+      const raw = await store.readReviewBuffer(reviewId);
       return binary(200, raw, name, DOCX_MIME);
     }
     const buffer = await sheetsToBuffer(doc.sheets);
@@ -430,8 +560,16 @@ async function handleExport(request) {
       EXPORT_RATE_MAX,
       'Too many downloads; try again shortly'
     );
-    const meta = await store.loadMeta();
-    const exportDoc = buildExportDocument(meta);
+    const reviewId = await requireReviewId(request, null);
+    const summary = await store.getReviewSummary(reviewId);
+    const meta = await store.loadReviewMeta(reviewId);
+    const exportDoc = buildExportDocument({
+      ...meta,
+      filename: summary.filename,
+      uploadedAt: summary.uploadedAt,
+      kind: summary.kind,
+    });
+    exportDoc.reviewId = reviewId;
     exportDoc.comments = (exportDoc.comments || []).map((entry) => {
       const cleaned = stripAuthorSub(entry);
       if (Array.isArray(cleaned.suggestions)) {
@@ -440,12 +578,13 @@ async function handleExport(request) {
       return cleaned;
     });
     const format = String(
-      new URL(request.url).searchParams.get('format') || 'json'
+      requestUrl(request).searchParams.get('format') || 'json'
     ).toLowerCase();
     if (format === 'xlsx' || format === 'excel') {
       const buffer = await buildExportXlsx(exportDoc);
-      const base = (meta.filename || 'peer-review')
+      const base = (summary.filename || 'peer-review')
         .replace(/\.xlsx$/i, '')
+        .replace(/\.docx$/i, '')
         .replace(/[^\w.\-]+/g, '_');
       return binary(200, buffer, `${base}-comments.xlsx`, XLSX_MIME);
     }
@@ -473,23 +612,19 @@ async function handleUpload(request) {
       'Too many uploads; try again shortly'
     );
 
-    const has = await store.hasWorkbook();
-    const meta = await store.loadMeta();
+    const replaceId = reviewIdFromRequest(request, null);
     let nextOwner = null;
 
     if (access.mode === 'identity') {
-      // Only the recorded owner may replace. Unowned existing workbooks
-      // cannot be claimed (closes the seed / release hole).
-      if (has) {
-        if (!meta.uploaderSub || meta.uploaderSub !== access.identity.sub) {
-          return json(403, {
-            error: 'Only the person who uploaded this workbook can replace it',
-          });
-        }
+      if (replaceId) {
+        await assertHostedOwner(
+          access.identity,
+          replaceId,
+          'replace this document'
+        );
       }
       nextOwner = access.identity.sub;
     }
-    // Self-host (open): name-only, no ownership lock — nextOwner stays null.
 
     const ab = await request.arrayBuffer();
     if (ab.byteLength > MAX_UPLOAD_BYTES) {
@@ -506,31 +641,35 @@ async function handleUpload(request) {
       return json(400, { error: 'Only .xlsx or .docx files are supported' });
     }
 
+    let opts;
     if (isDocx) {
-      const parsed = await parseDocx(buffer);
-      await store.saveWorkbookBuffer(
-        buffer,
-        filename,
-        { kind: 'word', sheets: [{ name: WORD_SHEET }] },
-        nextOwner
-      );
-      // Touch cache with parsed paragraph count for logging clarity.
-      void parsed.paragraphs.length;
+      opts = { kind: 'word', sheets: [{ name: WORD_SHEET }] };
     } else {
       const parsed = await parseWorkbook(buffer);
-      await store.saveWorkbookBuffer(
-        buffer,
-        filename,
-        {
-          kind: 'workbook',
-          sheets: parsed.sheets.map((s) => ({ name: s.name })),
-        },
-        nextOwner
-      );
+      opts = {
+        kind: 'workbook',
+        sheets: parsed.sheets.map((s) => ({ name: s.name })),
+      };
     }
-    cachedDoc = null;
-    const doc = publicDocument(await loadDocument(true));
-    return json(200, doc);
+
+    const saved = await store.saveReviewDocument(
+      buffer,
+      filename,
+      opts,
+      nextOwner,
+      replaceId || null
+    );
+    invalidateDoc(saved.summary.id);
+    if (isDocx) {
+      await parseDocx(buffer, { reviewId: saved.summary.id });
+    }
+    const doc = publicDocument(await loadDocument(saved.summary.id, true));
+    const reviews = await store.listReviews();
+    return json(200, {
+      ...doc,
+      reviews,
+      created: saved.created,
+    });
   } catch (err) {
     return json(err.status || 500, { error: err.message || 'Upload failed' });
   }
@@ -588,17 +727,19 @@ async function handleClearReview(request) {
       WRITE_RATE_MAX,
       'Too many writes; try again shortly'
     );
-    if (access.mode === 'identity') {
-      const meta = await store.loadMeta();
-      if (!meta.uploaderSub || meta.uploaderSub !== access.identity.sub) {
-        return json(403, {
-          error: 'Only the workbook owner can clear review data',
-        });
-      }
+    let body = {};
+    try {
+      body = await request.clone().json();
+    } catch {
+      body = {};
     }
-    await store.clearReviewData();
-    cachedDoc = null;
-    return json(200, publicDocument(await loadDocument(true)));
+    const reviewId = await requireReviewId(request, body);
+    if (access.mode === 'identity') {
+      await assertHostedOwner(access.identity, reviewId, 'clear review data');
+    }
+    await store.clearReviewData(reviewId);
+    invalidateDoc(reviewId);
+    return json(200, publicDocument(await loadDocument(reviewId, true)));
   } catch (err) {
     return json(err.status || 400, {
       error: err.message || 'Could not clear review data',
@@ -623,6 +764,7 @@ async function handleComments(request) {
       return json(413, { error: 'Payload too large' });
     }
     const body = JSON.parse(raw.toString('utf8'));
+    const reviewId = await requireReviewId(request, body);
     let author;
     let authorSub = null;
     if (access.mode === 'identity') {
@@ -668,9 +810,12 @@ async function handleComments(request) {
       text,
       createdAt: new Date().toISOString(),
     };
-    await store.addComment(comment);
-    if (cachedDoc) cachedDoc.comments = (await store.loadMeta()).comments;
-    return json(201, stripAuthorSub(comment));
+    await store.addComment(reviewId, comment);
+    const cached = docCache.get(reviewId);
+    if (cached) {
+      cached.comments = (await store.loadReviewMeta(reviewId)).comments;
+    }
+    return json(201, { ...stripAuthorSub(comment), reviewId });
   } catch (err) {
     return json(err.status || 400, {
       error: err.message || 'Invalid comment',
@@ -695,6 +840,7 @@ async function handleSuggestions(request) {
       return json(413, { error: 'Payload too large' });
     }
     const body = JSON.parse(raw.toString('utf8'));
+    const reviewId = await requireReviewId(request, body);
     let author;
     let authorSub = null;
     if (access.mode === 'identity') {
@@ -721,12 +867,13 @@ async function handleSuggestions(request) {
       text,
       createdAt: new Date().toISOString(),
     };
-    await store.addSuggestion(suggestion);
-    cachedDoc = null;
-    const doc = publicDocument(await loadDocument(true));
+    await store.addSuggestion(reviewId, suggestion);
+    invalidateDoc(reviewId);
+    const doc = publicDocument(await loadDocument(reviewId, true));
     return json(201, {
       suggestion: stripAuthorSub(suggestion),
       document: doc,
+      reviewId,
     });
   } catch (err) {
     return json(err.status || 400, {
@@ -744,7 +891,8 @@ async function handleWordMedia(request, id) {
     if (!safeId || safeId.length < 8) {
       return json(404, { error: 'Not found' });
     }
-    const item = getWordMedia(safeId);
+    const reviewId = reviewIdFromRequest(request, null) || null;
+    const item = getWordMedia(safeId, reviewId);
     if (!item) {
       return json(404, { error: 'Media not found (re-upload the document)' });
     }
@@ -779,6 +927,7 @@ async function handleRowOks(request) {
       return json(413, { error: 'Payload too large' });
     }
     const body = JSON.parse(raw.toString('utf8'));
+    const reviewId = await requireReviewId(request, body);
     let author;
     let authorSub = null;
     if (access.mode === 'identity') {
@@ -804,13 +953,14 @@ async function handleRowOks(request) {
       row,
       createdAt: new Date().toISOString(),
     };
-    const saved = await store.setRowOk(entry, Boolean(ok));
-    cachedDoc = null;
-    const doc = publicDocument(await loadDocument(true));
+    const saved = await store.setRowOk(reviewId, entry, Boolean(ok));
+    invalidateDoc(reviewId);
+    const doc = publicDocument(await loadDocument(reviewId, true));
     return json(ok ? 201 : 200, {
       ok: Boolean(ok),
       rowOk: saved ? stripAuthorSub(saved) : null,
       document: doc,
+      reviewId,
     });
   } catch (err) {
     return json(err.status || 400, {
@@ -821,6 +971,8 @@ async function handleRowOks(request) {
 
 module.exports = {
   handleMe,
+  handleReviewsList,
+  handleReviewDelete,
   handleDocumentGet,
   handleDownload,
   handleExport,
@@ -835,4 +987,5 @@ module.exports = {
   ensureSeeded,
   loadDocument,
   publicDocument,
+  reviewIdFromRequest,
 };

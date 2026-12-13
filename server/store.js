@@ -1,19 +1,26 @@
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { normalizeCategory, categoryTag } = require('./export');
 const { sql, useDatabase } = require('./db');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
-const META_PATH = path.join(DATA_DIR, 'document.json');
-const WORKBOOK_PATH = path.join(DATA_DIR, 'workbook.xlsx');
+const APP_PATH = path.join(DATA_DIR, 'app.json');
+const LEGACY_META_PATH = path.join(DATA_DIR, 'document.json');
+const LEGACY_WORKBOOK_PATH = path.join(DATA_DIR, 'workbook.xlsx');
+const REVIEWS_DIR = path.join(DATA_DIR, 'reviews');
+const INDEX_PATH = path.join(REVIEWS_DIR, 'index.json');
 
+const MAX_REVIEWS = 40;
 const MAX_COMMENTS = 2_000;
 const MAX_SUGGESTIONS = 2_000;
 const MAX_ROW_OKS = 5_000;
 const MAX_COMMENTS_PER_AUTHOR = 100;
 const MAX_SUGGESTIONS_PER_AUTHOR = 100;
+
+let migrated = false;
 
 function authorBucketKey(item) {
   if (item && typeof item.authorSub === 'string' && item.authorSub) {
@@ -30,18 +37,27 @@ function ensureDataDir() {
   }
 }
 
-function defaultMeta() {
+function ensureReviewsDir() {
+  ensureDataDir();
+  if (!fs.existsSync(REVIEWS_DIR)) {
+    fs.mkdirSync(REVIEWS_DIR, { recursive: true });
+  }
+}
+
+function newReviewId() {
+  return crypto.randomBytes(8).toString('hex');
+}
+
+function defaultApp() {
+  return { reviewers: {} };
+}
+
+function defaultReviewMeta() {
   return {
-    filename: null,
-    uploadedAt: null,
-    uploaderSub: null,
-    /** 'workbook' (.xlsx) or 'word' (.docx) */
-    kind: 'workbook',
     sheets: [],
     comments: [],
     suggestions: [],
     rowOks: [],
-    reviewers: {},
   };
 }
 
@@ -54,94 +70,382 @@ function normalizeComment(comment) {
   };
 }
 
-function normalizeMeta(parsed) {
-  const kind =
-    parsed.kind === 'word' ||
-    (typeof parsed.filename === 'string' && /\.docx$/i.test(parsed.filename))
-      ? 'word'
-      : 'workbook';
+function normalizeReviewMeta(parsed) {
+  const src = parsed && typeof parsed === 'object' ? parsed : {};
   return {
-    ...defaultMeta(),
-    ...parsed,
-    kind,
-    comments: Array.isArray(parsed.comments)
-      ? parsed.comments.map(normalizeComment)
+    sheets: Array.isArray(src.sheets) ? src.sheets : [],
+    comments: Array.isArray(src.comments)
+      ? src.comments.map(normalizeComment)
       : [],
-    suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : [],
-    rowOks: Array.isArray(parsed.rowOks) ? parsed.rowOks : [],
-    sheets: Array.isArray(parsed.sheets) ? parsed.sheets : [],
-    reviewers:
-      parsed.reviewers && typeof parsed.reviewers === 'object'
-        ? parsed.reviewers
-        : {},
-    uploaderSub:
-      typeof parsed.uploaderSub === 'string' ? parsed.uploaderSub : null,
+    suggestions: Array.isArray(src.suggestions) ? src.suggestions : [],
+    rowOks: Array.isArray(src.rowOks) ? src.rowOks : [],
   };
 }
 
-function loadMetaFile() {
+function reviewDir(id) {
+  return path.join(REVIEWS_DIR, String(id));
+}
+
+function reviewMetaPath(id) {
+  return path.join(reviewDir(id), 'meta.json');
+}
+
+function reviewFilePath(id) {
+  return path.join(reviewDir(id), 'document.bin');
+}
+
+function titleFromFilename(filename) {
+  const base = path.basename(String(filename || 'Untitled'), path.extname(filename || ''));
+  return base || 'Untitled';
+}
+
+function summaryFromRow(row) {
+  return {
+    id: String(row.id),
+    filename: row.filename || null,
+    kind: row.kind === 'word' ? 'word' : 'workbook',
+    title: row.title || titleFromFilename(row.filename),
+    uploadedAt: row.uploaded_at || row.uploadedAt || null,
+    uploaderSub:
+      typeof row.uploader_sub === 'string'
+        ? row.uploader_sub
+        : typeof row.uploaderSub === 'string'
+          ? row.uploaderSub
+          : null,
+    hasDocument: row.hasDocument !== false && (row.bytes != null || row.hasFile === true),
+  };
+}
+
+async function loadAppFile() {
   ensureDataDir();
-  if (!fs.existsSync(META_PATH)) return defaultMeta();
+  if (!fs.existsSync(APP_PATH)) {
+    // Legacy document.json may hold reviewers.
+    if (fs.existsSync(LEGACY_META_PATH)) {
+      try {
+        const legacy = JSON.parse(fs.readFileSync(LEGACY_META_PATH, 'utf8'));
+        return {
+          reviewers:
+            legacy.reviewers && typeof legacy.reviewers === 'object'
+              ? legacy.reviewers
+              : {},
+        };
+      } catch {
+        return defaultApp();
+      }
+    }
+    return defaultApp();
+  }
   try {
-    return normalizeMeta(JSON.parse(fs.readFileSync(META_PATH, 'utf8')));
+    const parsed = JSON.parse(fs.readFileSync(APP_PATH, 'utf8'));
+    return {
+      reviewers:
+        parsed.reviewers && typeof parsed.reviewers === 'object'
+          ? parsed.reviewers
+          : {},
+    };
   } catch {
-    return defaultMeta();
+    return defaultApp();
   }
 }
 
-function saveMetaFile(meta) {
+async function saveAppFile(app) {
   ensureDataDir();
-  const tmp = META_PATH + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(meta, null, 2), 'utf8');
-  fs.renameSync(tmp, META_PATH);
+  const tmp = APP_PATH + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(app, null, 2), 'utf8');
+  fs.renameSync(tmp, APP_PATH);
 }
 
-async function loadMetaDb() {
+async function loadAppDb() {
   const rows = await sql('select payload from app_meta where id = 1');
-  if (!rows.length || !rows[0].payload) return defaultMeta();
+  if (!rows.length || !rows[0].payload) return defaultApp();
   const payload =
     typeof rows[0].payload === 'string'
       ? JSON.parse(rows[0].payload)
       : rows[0].payload;
-  return normalizeMeta(payload || {});
+  return {
+    reviewers:
+      payload && payload.reviewers && typeof payload.reviewers === 'object'
+        ? payload.reviewers
+        : {},
+  };
 }
 
-async function saveMetaDb(meta) {
+async function saveAppDb(app) {
   await sql(
     `insert into app_meta (id, payload) values (1, $1::jsonb)
      on conflict (id) do update set payload = excluded.payload`,
-    [JSON.stringify(meta)]
+    [JSON.stringify({ reviewers: app.reviewers || {} })]
   );
 }
 
-async function loadMeta() {
-  if (useDatabase()) return loadMetaDb();
-  return loadMetaFile();
+async function loadApp() {
+  if (useDatabase()) return loadAppDb();
+  return loadAppFile();
 }
 
-async function saveMeta(meta) {
-  if (useDatabase()) return saveMetaDb(meta);
-  return saveMetaFile(meta);
+async function saveApp(app) {
+  if (useDatabase()) return saveAppDb(app);
+  return saveAppFile(app);
 }
 
-async function hasWorkbook() {
+function readIndexFile() {
+  ensureReviewsDir();
+  if (!fs.existsSync(INDEX_PATH)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(INDEX_PATH, 'utf8'));
+    return Array.isArray(parsed.reviews) ? parsed.reviews : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeIndexFile(reviews) {
+  ensureReviewsDir();
+  const tmp = INDEX_PATH + '.tmp';
+  fs.writeFileSync(
+    tmp,
+    JSON.stringify({ reviews }, null, 2),
+    'utf8'
+  );
+  fs.renameSync(tmp, INDEX_PATH);
+}
+
+function readReviewMetaFile(id) {
+  const p = reviewMetaPath(id);
+  if (!fs.existsSync(p)) return defaultReviewMeta();
+  try {
+    return normalizeReviewMeta(JSON.parse(fs.readFileSync(p, 'utf8')));
+  } catch {
+    return defaultReviewMeta();
+  }
+}
+
+function writeReviewMetaFile(id, meta) {
+  const dir = reviewDir(id);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const p = reviewMetaPath(id);
+  const tmp = p + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(normalizeReviewMeta(meta), null, 2), 'utf8');
+  fs.renameSync(tmp, p);
+}
+
+async function migrateLegacyOnce() {
+  if (migrated) return;
+  migrated = true;
+
+  if (useDatabase()) {
+    try {
+      const existing = await sql('select id from reviews limit 1');
+      if (existing.length) return;
+      const wb = await sql(
+        'select bytes, filename, uploaded_at from workbook where id = 1'
+      );
+      if (!wb.length || wb[0].bytes == null) return;
+      const metaRows = await sql('select payload from app_meta where id = 1');
+      let payload = {};
+      if (metaRows.length && metaRows[0].payload) {
+        payload =
+          typeof metaRows[0].payload === 'string'
+            ? JSON.parse(metaRows[0].payload)
+            : metaRows[0].payload || {};
+      }
+      const id = newReviewId();
+      const kind =
+        payload.kind === 'word' || /\.docx$/i.test(wb[0].filename || '')
+          ? 'word'
+          : 'workbook';
+      const meta = normalizeReviewMeta({
+        sheets: payload.sheets,
+        comments: payload.comments,
+        suggestions: payload.suggestions,
+        rowOks: payload.rowOks,
+      });
+      const bytes = Buffer.isBuffer(wb[0].bytes)
+        ? wb[0].bytes
+        : Buffer.from(wb[0].bytes);
+      await sql(
+        `insert into reviews
+          (id, filename, kind, title, uploaded_at, uploader_sub, meta, bytes)
+         values ($1,$2,$3,$4,$5::timestamptz,$6,$7::jsonb,$8)`,
+        [
+          id,
+          wb[0].filename || 'document.xlsx',
+          kind,
+          titleFromFilename(wb[0].filename),
+          wb[0].uploaded_at || new Date().toISOString(),
+          typeof payload.uploaderSub === 'string' ? payload.uploaderSub : null,
+          JSON.stringify(meta),
+          bytes,
+        ]
+      );
+      await saveAppDb({
+        reviewers:
+          payload.reviewers && typeof payload.reviewers === 'object'
+            ? payload.reviewers
+            : {},
+      });
+    } catch (err) {
+      // reviews table may not exist yet during early boot; ignore.
+      if (!/reviews/i.test(String(err && err.message))) throw err;
+    }
+    return;
+  }
+
+  ensureReviewsDir();
+  const index = readIndexFile();
+  if (index.length) return;
+  if (!fs.existsSync(LEGACY_WORKBOOK_PATH) && !fs.existsSync(LEGACY_META_PATH)) {
+    return;
+  }
+  let legacy = {};
+  if (fs.existsSync(LEGACY_META_PATH)) {
+    try {
+      legacy = JSON.parse(fs.readFileSync(LEGACY_META_PATH, 'utf8'));
+    } catch {
+      legacy = {};
+    }
+  }
+  const id = newReviewId();
+  const filename = legacy.filename || 'workbook.xlsx';
+  const kind =
+    legacy.kind === 'word' || /\.docx$/i.test(filename) ? 'word' : 'workbook';
+  const summary = {
+    id,
+    filename,
+    kind,
+    title: titleFromFilename(filename),
+    uploadedAt: legacy.uploadedAt || new Date().toISOString(),
+    uploaderSub:
+      typeof legacy.uploaderSub === 'string' ? legacy.uploaderSub : null,
+    hasDocument: fs.existsSync(LEGACY_WORKBOOK_PATH),
+  };
+  writeIndexFile([summary]);
+  writeReviewMetaFile(id, {
+    sheets: legacy.sheets,
+    comments: legacy.comments,
+    suggestions: legacy.suggestions,
+    rowOks: legacy.rowOks,
+  });
+  if (fs.existsSync(LEGACY_WORKBOOK_PATH)) {
+    fs.mkdirSync(reviewDir(id), { recursive: true });
+    fs.copyFileSync(LEGACY_WORKBOOK_PATH, reviewFilePath(id));
+  }
+  await saveAppFile({
+    reviewers:
+      legacy.reviewers && typeof legacy.reviewers === 'object'
+        ? legacy.reviewers
+        : {},
+  });
+}
+
+async function listReviews() {
+  await migrateLegacyOnce();
   if (useDatabase()) {
     const rows = await sql(
-      'select 1 as ok from workbook where id = 1 and bytes is not null'
+      `select id, filename, kind, title, uploaded_at, uploader_sub,
+              (bytes is not null) as has_file
+       from reviews
+       order by uploaded_at desc nulls last, id asc`
+    );
+    return rows.map((r) =>
+      summaryFromRow({
+        ...r,
+        hasFile: !!r.has_file,
+      })
+    );
+  }
+  return readIndexFile().map((r) =>
+    summaryFromRow({
+      ...r,
+      hasFile: fs.existsSync(reviewFilePath(r.id)),
+    })
+  );
+}
+
+async function getReviewSummary(id) {
+  const reviews = await listReviews();
+  return reviews.find((r) => r.id === id) || null;
+}
+
+async function loadReviewMeta(id) {
+  await migrateLegacyOnce();
+  if (!id) {
+    const err = new Error('reviewId is required');
+    err.status = 400;
+    throw err;
+  }
+  if (useDatabase()) {
+    const rows = await sql('select meta from reviews where id = $1', [id]);
+    if (!rows.length) {
+      const err = new Error('Review not found');
+      err.status = 404;
+      throw err;
+    }
+    return normalizeReviewMeta(rows[0].meta);
+  }
+  const index = readIndexFile();
+  if (!index.some((r) => r.id === id)) {
+    const err = new Error('Review not found');
+    err.status = 404;
+    throw err;
+  }
+  return readReviewMetaFile(id);
+}
+
+async function saveReviewMeta(id, meta) {
+  await migrateLegacyOnce();
+  if (useDatabase()) {
+    const rows = await sql(
+      `update reviews set meta = $2::jsonb where id = $1 returning id`,
+      [id, JSON.stringify(normalizeReviewMeta(meta))]
+    );
+    if (!rows.length) {
+      const err = new Error('Review not found');
+      err.status = 404;
+      throw err;
+    }
+    return normalizeReviewMeta(meta);
+  }
+  const index = readIndexFile();
+  if (!index.some((r) => r.id === id)) {
+    const err = new Error('Review not found');
+    err.status = 404;
+    throw err;
+  }
+  writeReviewMetaFile(id, meta);
+  return normalizeReviewMeta(meta);
+}
+
+async function hasReviewDocument(id) {
+  await migrateLegacyOnce();
+  if (useDatabase()) {
+    const rows = await sql(
+      'select 1 as ok from reviews where id = $1 and bytes is not null',
+      [id]
     );
     return rows.length > 0;
   }
-  return fs.existsSync(WORKBOOK_PATH);
+  return fs.existsSync(reviewFilePath(id));
+}
+
+async function readReviewBuffer(id) {
+  if (!(await hasReviewDocument(id))) return null;
+  if (useDatabase()) {
+    const rows = await sql('select bytes from reviews where id = $1', [id]);
+    if (!rows.length || rows[0].bytes == null) return null;
+    return Buffer.isBuffer(rows[0].bytes)
+      ? rows[0].bytes
+      : Buffer.from(rows[0].bytes);
+  }
+  return fs.readFileSync(reviewFilePath(id));
 }
 
 /**
- * Persist uploaded bytes (xlsx or docx) and reset review annotations.
- * @param {Buffer} buffer
- * @param {string} filename
- * @param {{ kind?: 'workbook'|'word', sheets?: Array<{name:string}> }} opts
- * @param {string|null|undefined} uploaderSub
+ * Create a new review or replace an existing review's document.
+ * @returns {{ summary: object, meta: object, created: boolean }}
  */
-async function saveWorkbookBuffer(buffer, filename, opts, uploaderSub) {
+async function saveReviewDocument(buffer, filename, opts, uploaderSub, reviewId) {
+  await migrateLegacyOnce();
   const sheets = Array.isArray(opts)
     ? opts
     : Array.isArray(opts && opts.sheets)
@@ -153,69 +457,145 @@ async function saveWorkbookBuffer(buffer, filename, opts, uploaderSub) {
       : /\.docx$/i.test(filename || '')
         ? 'word'
         : 'workbook';
+  const title =
+    (opts && opts.title && String(opts.title).trim().slice(0, 120)) ||
+    titleFromFilename(filename);
+  const uploadedAt = new Date().toISOString();
+  const meta = {
+    sheets,
+    comments: [],
+    suggestions: [],
+    rowOks: [],
+  };
 
-  const meta = await loadMeta();
-  meta.filename = filename;
-  meta.uploadedAt = new Date().toISOString();
-  meta.kind = kind;
-  meta.sheets = sheets;
-  if (uploaderSub !== undefined) {
-    meta.uploaderSub = uploaderSub || null;
+  if (reviewId) {
+    const existing = await getReviewSummary(reviewId);
+    if (!existing) {
+      const err = new Error('Review not found');
+      err.status = 404;
+      throw err;
+    }
+    const summary = {
+      id: reviewId,
+      filename,
+      kind,
+      title,
+      uploadedAt,
+      uploaderSub:
+        uploaderSub !== undefined ? uploaderSub || null : existing.uploaderSub,
+      hasDocument: true,
+    };
+    if (useDatabase()) {
+      await sql(
+        `update reviews set
+           filename = $2,
+           kind = $3,
+           title = $4,
+           uploaded_at = $5::timestamptz,
+           uploader_sub = $6,
+           meta = $7::jsonb,
+           bytes = $8
+         where id = $1`,
+        [
+          reviewId,
+          filename,
+          kind,
+          title,
+          uploadedAt,
+          summary.uploaderSub,
+          JSON.stringify(meta),
+          buffer,
+        ]
+      );
+    } else {
+      const index = readIndexFile().map((r) => (r.id === reviewId ? summary : r));
+      writeIndexFile(index);
+      writeReviewMetaFile(reviewId, meta);
+      fs.mkdirSync(reviewDir(reviewId), { recursive: true });
+      fs.writeFileSync(reviewFilePath(reviewId), buffer);
+    }
+    return { summary, meta, created: false };
   }
-  meta.comments = [];
-  meta.suggestions = [];
-  meta.rowOks = [];
 
+  const reviews = await listReviews();
+  if (reviews.length >= MAX_REVIEWS) {
+    const err = new Error(`Review limit reached (max ${MAX_REVIEWS})`);
+    err.status = 429;
+    throw err;
+  }
+  const id = newReviewId();
+  const summary = {
+    id,
+    filename,
+    kind,
+    title,
+    uploadedAt,
+    uploaderSub: uploaderSub || null,
+    hasDocument: true,
+  };
   if (useDatabase()) {
     await sql(
-      `insert into workbook (id, bytes, filename, uploaded_at)
-       values (1, $1, $2, $3::timestamptz)
-       on conflict (id) do update set
-         bytes = excluded.bytes,
-         filename = excluded.filename,
-         uploaded_at = excluded.uploaded_at`,
-      [buffer, filename, meta.uploadedAt]
+      `insert into reviews
+        (id, filename, kind, title, uploaded_at, uploader_sub, meta, bytes)
+       values ($1,$2,$3,$4,$5::timestamptz,$6,$7::jsonb,$8)`,
+      [
+        id,
+        filename,
+        kind,
+        title,
+        uploadedAt,
+        summary.uploaderSub,
+        JSON.stringify(meta),
+        buffer,
+      ]
     );
-    await saveMetaDb(meta);
-    return meta;
+  } else {
+    const index = [summary, ...readIndexFile()];
+    writeIndexFile(index);
+    writeReviewMetaFile(id, meta);
+    fs.mkdirSync(reviewDir(id), { recursive: true });
+    fs.writeFileSync(reviewFilePath(id), buffer);
   }
-
-  ensureDataDir();
-  fs.writeFileSync(WORKBOOK_PATH, buffer);
-  saveMetaFile(meta);
-  return meta;
+  return { summary, meta, created: true };
 }
 
-async function clearReviewData() {
-  const meta = await loadMeta();
+async function deleteReview(id) {
+  await migrateLegacyOnce();
+  if (useDatabase()) {
+    const rows = await sql('delete from reviews where id = $1 returning id', [
+      id,
+    ]);
+    if (!rows.length) {
+      const err = new Error('Review not found');
+      err.status = 404;
+      throw err;
+    }
+    return;
+  }
+  const index = readIndexFile();
+  if (!index.some((r) => r.id === id)) {
+    const err = new Error('Review not found');
+    err.status = 404;
+    throw err;
+  }
+  writeIndexFile(index.filter((r) => r.id !== id));
+  const dir = reviewDir(id);
+  if (fs.existsSync(dir)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function clearReviewData(id) {
+  const meta = await loadReviewMeta(id);
   meta.comments = [];
   meta.suggestions = [];
   meta.rowOks = [];
-  await saveMeta(meta);
+  await saveReviewMeta(id, meta);
   return meta;
 }
 
-async function releaseUploadOwner() {
-  const meta = await loadMeta();
-  meta.uploaderSub = null;
-  await saveMeta(meta);
-  return meta;
-}
-
-async function readWorkbookBuffer() {
-  if (!(await hasWorkbook())) return null;
-  if (useDatabase()) {
-    const rows = await sql('select bytes from workbook where id = 1');
-    if (!rows.length || rows[0].bytes == null) return null;
-    return Buffer.isBuffer(rows[0].bytes)
-      ? rows[0].bytes
-      : Buffer.from(rows[0].bytes);
-  }
-  return fs.readFileSync(WORKBOOK_PATH);
-}
-
-async function addComment(comment) {
-  const meta = await loadMeta();
+async function addComment(id, comment) {
+  const meta = await loadReviewMeta(id);
   if (meta.comments.length >= MAX_COMMENTS) {
     const err = new Error(`Comment limit reached (max ${MAX_COMMENTS})`);
     err.status = 429;
@@ -231,12 +611,12 @@ async function addComment(comment) {
     throw err;
   }
   meta.comments.push(comment);
-  await saveMeta(meta);
+  await saveReviewMeta(id, meta);
   return comment;
 }
 
-async function addSuggestion(suggestion) {
-  const meta = await loadMeta();
+async function addSuggestion(id, suggestion) {
+  const meta = await loadReviewMeta(id);
   const next = meta.suggestions.filter(
     (s) =>
       !(
@@ -263,16 +643,12 @@ async function addSuggestion(suggestion) {
   }
   next.push(suggestion);
   meta.suggestions = next;
-  await saveMeta(meta);
+  await saveReviewMeta(id, meta);
   return suggestion;
 }
 
-/**
- * Toggle a reviewer's "line OK" mark for a sheet row.
- * Each reviewer may have at most one OK per sheet+row; ok=false removes it.
- */
-async function setRowOk(entry, ok) {
-  const meta = await loadMeta();
+async function setRowOk(id, entry, ok) {
+  const meta = await loadReviewMeta(id);
   const sameAuthor = (existing) =>
     existing.sheet === entry.sheet &&
     existing.row === entry.row &&
@@ -291,7 +667,7 @@ async function setRowOk(entry, ok) {
     next.push(entry);
   }
   meta.rowOks = next;
-  await saveMeta(meta);
+  await saveReviewMeta(id, meta);
   return ok ? entry : null;
 }
 
@@ -302,9 +678,9 @@ async function claimReviewerName(sub, name) {
     err.status = 400;
     throw err;
   }
-  const meta = await loadMeta();
+  const app = await loadApp();
   const lower = cleaned.toLowerCase();
-  for (const [otherSub, otherName] of Object.entries(meta.reviewers)) {
+  for (const [otherSub, otherName] of Object.entries(app.reviewers || {})) {
     if (otherSub === sub) continue;
     if (String(otherName).toLowerCase() === lower) {
       const err = new Error('That display name is already in use');
@@ -312,40 +688,101 @@ async function claimReviewerName(sub, name) {
       throw err;
     }
   }
-  meta.reviewers[sub] = cleaned;
-  await saveMeta(meta);
+  app.reviewers[sub] = cleaned;
+  await saveApp(app);
   return cleaned;
 }
 
 async function getReviewerName(sub) {
   if (!sub) return null;
-  const meta = await loadMeta();
-  return meta.reviewers[sub] || null;
+  const app = await loadApp();
+  return (app.reviewers && app.reviewers[sub]) || null;
 }
 
-function workbookPath() {
-  return WORKBOOK_PATH;
+/** Resolve reviewId: explicit, else sole review, else null. */
+async function resolveReviewId(requested) {
+  await migrateLegacyOnce();
+  const id = requested ? String(requested).trim() : '';
+  if (id) {
+    const found = await getReviewSummary(id);
+    if (!found) {
+      const err = new Error('Review not found');
+      err.status = 404;
+      throw err;
+    }
+    return id;
+  }
+  const reviews = await listReviews();
+  if (reviews.length === 1) return reviews[0].id;
+  return null;
 }
 
 module.exports = {
   DATA_DIR,
+  MAX_REVIEWS,
   MAX_COMMENTS,
   MAX_SUGGESTIONS,
   MAX_ROW_OKS,
   MAX_COMMENTS_PER_AUTHOR,
   MAX_SUGGESTIONS_PER_AUTHOR,
-  loadMeta,
-  saveMeta,
-  hasWorkbook,
-  saveWorkbookBuffer,
+  listReviews,
+  getReviewSummary,
+  loadReviewMeta,
+  saveReviewMeta,
+  hasReviewDocument,
+  readReviewBuffer,
+  saveReviewDocument,
+  deleteReview,
   clearReviewData,
-  releaseUploadOwner,
-  readWorkbookBuffer,
   addComment,
   addSuggestion,
   setRowOk,
   claimReviewerName,
   getReviewerName,
-  workbookPath,
+  resolveReviewId,
+  newReviewId,
   useDatabase,
+  // Back-compat aliases used by older scripts during transition
+  loadMeta: async (id) => {
+    const reviewId = id || (await resolveReviewId(null));
+    if (!reviewId) return { ...defaultReviewMeta(), filename: null, kind: 'workbook', uploadedAt: null, uploaderSub: null, reviewers: (await loadApp()).reviewers };
+    const summary = await getReviewSummary(reviewId);
+    const meta = await loadReviewMeta(reviewId);
+    return {
+      ...meta,
+      filename: summary.filename,
+      kind: summary.kind,
+      uploadedAt: summary.uploadedAt,
+      uploaderSub: summary.uploaderSub,
+      reviewers: (await loadApp()).reviewers,
+    };
+  },
+  hasWorkbook: async (id) => {
+    const reviewId = id || (await resolveReviewId(null));
+    if (!reviewId) return false;
+    return hasReviewDocument(reviewId);
+  },
+  readWorkbookBuffer: async (id) => {
+    const reviewId = id || (await resolveReviewId(null));
+    if (!reviewId) return null;
+    return readReviewBuffer(reviewId);
+  },
+  saveWorkbookBuffer: async (buffer, filename, opts, uploaderSub, reviewId) => {
+    const result = await saveReviewDocument(
+      buffer,
+      filename,
+      opts,
+      uploaderSub,
+      reviewId
+    );
+    return {
+      ...result.meta,
+      filename: result.summary.filename,
+      kind: result.summary.kind,
+      uploadedAt: result.summary.uploadedAt,
+      uploaderSub: result.summary.uploaderSub,
+      reviewId: result.summary.id,
+    };
+  },
+  workbookPath: () => LEGACY_WORKBOOK_PATH,
 };

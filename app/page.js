@@ -37,6 +37,12 @@ export default function Page() {
             </div>
           </div>
           <div className="topbar-actions">
+            <label className="review-switcher" title="Active review">
+              <span className="sr-only">Review</span>
+              <select id="review-select" aria-label="Active review">
+                <option value="">No reviews yet</option>
+              </select>
+            </label>
             <span
               id="presence"
               className="presence"
@@ -45,14 +51,36 @@ export default function Page() {
             <span id="conn-status" className="conn" data-state="connecting">
               Connecting…
             </span>
-            <label className="upload-btn">
-              Upload
+            <label className="upload-btn" title="Start a new review with a document">
+              New review
               <input
                 id="file-input"
                 type="file"
                 accept=".xlsx,.docx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
               />
             </label>
+            <label
+              className="ghost-btn replace-btn"
+              title="Replace the document in the active review"
+              id="replace-label"
+              hidden
+            >
+              Replace
+              <input
+                id="replace-input"
+                type="file"
+                accept=".xlsx,.docx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+              />
+            </label>
+            <button
+              type="button"
+              id="delete-review"
+              className="ghost-btn"
+              hidden
+              title="Delete this review"
+            >
+              Delete
+            </button>
             <a id="download-link" className="ghost-btn" href="api/download" hidden>
               Download
             </a>
@@ -93,8 +121,9 @@ export default function Page() {
           <section className="grid-pane">
             <div id="grid-wrap" className="grid-wrap">
               <p id="empty-state" className="empty">
-                Upload a multi-sheet <code>.xlsx</code> or a Word{' '}
-                <code>.docx</code> to begin the review.
+                Start a <strong>New review</strong> with a multi-sheet{' '}
+                <code>.xlsx</code> or a Word <code>.docx</code>. Switch reviews
+                from the top bar to work on several documents at once.
               </p>
               <table id="sheet-grid" className="sheet-grid" hidden>
                 <thead></thead>

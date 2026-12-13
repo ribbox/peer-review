@@ -42,16 +42,38 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <label class="review-switcher" title="Active review">
+            <span class="sr-only">Review</span>
+            <select id="review-select" aria-label="Active review">
+              <option value="">No reviews yet</option>
+            </select>
+          </label>
           <span id="presence" class="presence" title="Connected reviewers"></span>
           <span id="conn-status" class="conn" data-state="connecting">Connecting…</span>
-          <label class="upload-btn">
-            Upload
+          <label class="upload-btn" title="Start a new review with a document">
+            New review
             <input
               id="file-input"
               type="file"
               accept=".xlsx,.docx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             />
           </label>
+          <label
+            class="ghost-btn replace-btn"
+            title="Replace the document in the active review"
+            id="replace-label"
+            hidden
+          >
+            Replace
+            <input
+              id="replace-input"
+              type="file"
+              accept=".xlsx,.docx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            />
+          </label>
+          <button type="button" id="delete-review" class="ghost-btn" hidden title="Delete this review">
+            Delete
+          </button>
           <a id="download-link" class="ghost-btn" href="api/download" hidden>Download</a>
           <div id="export-menu" class="export-menu" hidden>
             <button type="button" id="export-toggle" class="ghost-btn" aria-haspopup="true" aria-expanded="false">
@@ -72,8 +94,8 @@
         <section class="grid-pane">
           <div id="grid-wrap" class="grid-wrap">
             <p id="empty-state" class="empty">
-              Upload a multi-sheet <code>.xlsx</code> or a Word <code>.docx</code>
-              to begin the review.
+              Start a <strong>New review</strong> with a multi-sheet <code>.xlsx</code> or a Word <code>.docx</code>.
+              Switch reviews from the top bar to work on several documents at once.
             </p>
             <table id="sheet-grid" class="sheet-grid" hidden>
               <thead></thead>
