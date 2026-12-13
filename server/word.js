@@ -52,12 +52,34 @@ const mediaStore =
   globalThis.__peerReviewWordMedia ||
   (globalThis.__peerReviewWordMedia = new Map());
 
-function clearWordMedia() {
-  mediaStore.clear();
+function mediaKey(reviewId, id) {
+  const mid = String(id || '');
+  if (!reviewId) return mid;
+  return `${String(reviewId)}:${mid}`;
 }
 
-function getWordMedia(id) {
-  return mediaStore.get(String(id || '')) || null;
+function clearWordMedia(reviewId) {
+  if (!reviewId) {
+    mediaStore.clear();
+    return;
+  }
+  const prefix = `${String(reviewId)}:`;
+  for (const key of [...mediaStore.keys()]) {
+    if (key.startsWith(prefix)) mediaStore.delete(key);
+  }
+}
+
+function getWordMedia(id, reviewId) {
+  const mid = String(id || '');
+  if (reviewId) {
+    return mediaStore.get(mediaKey(reviewId, mid)) || null;
+  }
+  if (mediaStore.has(mid)) return mediaStore.get(mid);
+  // Fallback: unique suffix match when reviewId omitted.
+  for (const [key, value] of mediaStore) {
+    if (key === mid || key.endsWith(`:${mid}`)) return value;
+  }
+  return null;
 }
 
 function assertSafeDocxBuffer(buffer) {
@@ -251,8 +273,9 @@ function mimeForMediaPath(mediaPath) {
  * @param {Map<string, string>} rels
  * @param {import('jszip')} zip
  * @param {{ count: number }} imageCounter
+ * @param {string|null} reviewId
  */
-async function imagesHtmlFromFragment(fragmentXml, rels, zip, imageCounter) {
+async function imagesHtmlFromFragment(fragmentXml, rels, zip, imageCounter, reviewId) {
   const parts = [];
   const embedRe =
     /(?:r:embed|r:link)=["'](rId[^"']+)["']/gi;
@@ -296,9 +319,12 @@ async function imagesHtmlFromFragment(fragmentXml, rels, zip, imageCounter) {
     }
     imageCounter.count += 1;
     const id = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 20);
-    mediaStore.set(id, { mime, buffer: buf });
+    mediaStore.set(mediaKey(reviewId, id), { mime, buffer: buf });
+    const q = reviewId
+      ? `?reviewId=${encodeURIComponent(String(reviewId))}`
+      : '';
     parts.push(
-      `<figure class="word-figure"><img src="api/word-media/${id}" alt="" loading="lazy" /></figure>`
+      `<figure class="word-figure"><img src="api/word-media/${id}${q}" alt="" loading="lazy" /></figure>`
     );
   }
   return parts.join('');
@@ -324,7 +350,15 @@ function numberSpanHtml(numberLabel) {
   return `<span class="word-list-num">${escapeHtml(label)}</span>`;
 }
 
-async function blockFromParagraph(pXml, index, rels, zip, imageCounter, numbering) {
+async function blockFromParagraph(
+  pXml,
+  index,
+  rels,
+  zip,
+  imageCounter,
+  numbering,
+  reviewId
+) {
   const styleMatch =
     /<w:pStyle\b[^>]*\bw:val="([^"]+)"/i.exec(pXml) ||
     /<w:pStyle\b[^>]*\bw:val='([^']+)'/i.exec(pXml);
@@ -332,7 +366,13 @@ async function blockFromParagraph(pXml, index, rels, zip, imageCounter, numberin
   const numberLabel = numbering ? numbering.nextLabel(pXml) : null;
   let text = textFromRuns(pXml);
   if (text.length > MAX_PARAGRAPH_CHARS) text = text.slice(0, MAX_PARAGRAPH_CHARS);
-  const imagesHtml = await imagesHtmlFromFragment(pXml, rels, zip, imageCounter);
+  const imagesHtml = await imagesHtmlFromFragment(
+    pXml,
+    rels,
+    zip,
+    imageCounter,
+    reviewId
+  );
   const hasDrawing = /<w:drawing\b|<w:pict\b|<v:imagedata\b/i.test(pXml);
 
   if (!text && !numberLabel && !imagesHtml && !hasDrawing && !/<w:pPr\b/i.test(pXml)) {
@@ -378,7 +418,7 @@ async function blockFromParagraph(pXml, index, rels, zip, imageCounter, numberin
   };
 }
 
-async function blockFromTable(tblXml, index, rels, zip, imageCounter) {
+async function blockFromTable(tblXml, index, rels, zip, imageCounter, reviewId) {
   const rows = [];
   let cellCount = 0;
   let rowXmlStart = 0;
@@ -413,7 +453,8 @@ async function blockFromTable(tblXml, index, rels, zip, imageCounter) {
         tcXml,
         rels,
         zip,
-        imageCounter
+        imageCounter,
+        reviewId
       );
       const inner = cellText
         ? `<div>${escapeHtml(cellText).replace(/\n/g, '<br>')}</div>`
@@ -444,7 +485,14 @@ async function blockFromTable(tblXml, index, rels, zip, imageCounter) {
 /**
  * @returns {Promise<{ paragraphs: Array<object> }>}
  */
-async function blocksFromDocument(xml, relsXml, zip, numberingXml, stylesXml) {
+async function blocksFromDocument(
+  xml,
+  relsXml,
+  zip,
+  numberingXml,
+  stylesXml,
+  reviewId
+) {
   const bodyMatch = /<w:body\b[^>]*>([\s\S]*?)<\/w:body>/i.exec(xml);
   const body = bodyMatch ? bodyMatch[1] : xml;
   const rels = parseRelationships(relsXml);
@@ -463,7 +511,14 @@ async function blocksFromDocument(xml, relsXml, zip, numberingXml, stylesXml) {
     }
     let block;
     if (item.kind === 'table') {
-      block = await blockFromTable(item.xml, index, rels, zip, imageCounter);
+      block = await blockFromTable(
+        item.xml,
+        index,
+        rels,
+        zip,
+        imageCounter,
+        reviewId
+      );
     } else {
       block = await blockFromParagraph(
         item.xml,
@@ -471,7 +526,8 @@ async function blocksFromDocument(xml, relsXml, zip, numberingXml, stylesXml) {
         rels,
         zip,
         imageCounter,
-        numbering
+        numbering,
+        reviewId
       );
       if (!block) {
         index -= 1;
@@ -490,13 +546,18 @@ async function blocksFromDocument(xml, relsXml, zip, numberingXml, stylesXml) {
   return { paragraphs };
 }
 
-async function parseDocx(buffer) {
+/**
+ * @param {Buffer} buffer
+ * @param {{ reviewId?: string|null }} [opts]
+ */
+async function parseDocx(buffer, opts) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 4) {
     const err = new Error('Invalid or empty .docx file');
     err.status = 400;
     throw err;
   }
   assertSafeDocxBuffer(buffer);
+  const reviewId = opts && opts.reviewId ? String(opts.reviewId) : null;
 
   let zip;
   try {
@@ -523,12 +584,19 @@ async function parseDocx(buffer) {
   const stylesFile =
     zip.file('word/styles.xml') || zip.file('/word/styles.xml');
 
-  clearWordMedia();
+  clearWordMedia(reviewId);
   const xml = await docFile.async('string');
   const relsXml = relsFile ? await relsFile.async('string') : '';
   const numberingXml = numberingFile ? await numberingFile.async('string') : '';
   const stylesXml = stylesFile ? await stylesFile.async('string') : '';
-  return blocksFromDocument(xml, relsXml, zip, numberingXml, stylesXml);
+  return blocksFromDocument(
+    xml,
+    relsXml,
+    zip,
+    numberingXml,
+    stylesXml,
+    reviewId
+  );
 }
 
 module.exports = {

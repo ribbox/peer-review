@@ -23,25 +23,28 @@ async function json(res) {
 async function run() {
   const doc = await json(await fetch(`${base}/api/document`));
   assert.ok(doc.hasDocument, 'sample document should be seeded');
+  assert.ok(doc.reviewId, 'document should include reviewId');
+  const reviewId = doc.reviewId;
   const sheet = doc.sheets[0].name;
   const row = doc.sheets[0].rows[0].rowIndex;
+  const q = `reviewId=${encodeURIComponent(reviewId)}`;
 
   await json(
     await fetch(`${base}/api/oks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ author: 'Alex Chen', sheet, row, ok: true }),
+      body: JSON.stringify({ author: 'Alex Chen', sheet, row, ok: true, reviewId }),
     })
   );
   await json(
     await fetch(`${base}/api/oks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ author: 'Sam Rivera', sheet, row, ok: true }),
+      body: JSON.stringify({ author: 'Sam Rivera', sheet, row, ok: true, reviewId }),
     })
   );
 
-  const after = await json(await fetch(`${base}/api/document`));
+  const after = await json(await fetch(`${base}/api/document?${q}`));
   const oks = (after.rowOks || []).filter((o) => o.sheet === sheet && o.row === row);
   const names = new Set(oks.map((o) => o.author));
   assert.ok(names.has('Alex Chen') && names.has('Sam Rivera'), names);
@@ -50,10 +53,10 @@ async function run() {
     await fetch(`${base}/api/oks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ author: 'Alex Chen', sheet, row, ok: false }),
+      body: JSON.stringify({ author: 'Alex Chen', sheet, row, ok: false, reviewId }),
     })
   );
-  const cleared = await json(await fetch(`${base}/api/document`));
+  const cleared = await json(await fetch(`${base}/api/document?${q}`));
   const left = (cleared.rowOks || []).filter((o) => o.sheet === sheet && o.row === row);
   assert.strictEqual(left.length, 1);
   assert.strictEqual(left[0].author, 'Sam Rivera');
@@ -63,7 +66,7 @@ async function run() {
     await fetch(`${base}/api/oks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ author: 'Sam Rivera', sheet, row, ok: false }),
+      body: JSON.stringify({ author: 'Sam Rivera', sheet, row, ok: false, reviewId }),
     })
   );
 
