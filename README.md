@@ -78,7 +78,7 @@ Corporate self-host keeps `npm start` (Node HTTP + WebSocket, file-backed `data/
 ## How it works
 
 1. Enter a **display name** (stored in the browser for convenience).
-2. **Upload** a `.xlsx` or `.docx` (spreadsheet sample is seeded on first start). Sheets appear as tabs for workbooks; Word opens a read-only reading view with an outline (paragraphs, **tables**, and **pictures**).
+2. **Upload** a `.xlsx` or `.docx` (spreadsheet sample is seeded on first start). Sheets appear as tabs for workbooks; Word opens a read-only reading view with an outline (paragraphs, **tables**, and **pictures**). List / outline numbers from the Word file are restored in the reading view and outline pane.
 3. Click a **cell**, **row**, or **paragraph** to select. Post a **comment** and pick a category: **`@min`** (minor), **`@maj`** (major), or **`@cmt`** (comment). Everyone connected sees category + text over WebSockets.
 4. Tick **This line/paragraph is OK** — each reviewer has their own tick; several people can OK the same place. Coloured ✓ marks show on the row number or paragraph gutter.
 5. Add a **suggestion** — for spreadsheets it lands in the **Suggestions** column; for Word it appears under the paragraph as a proposed rewrite.

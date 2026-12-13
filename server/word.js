@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const path = require('path');
 const JSZip = require('jszip');
 const { assertSafeZipBuffer } = require('./zip-guard');
+const { createNumberingResolver } = require('./word-numbering');
 
 /** Sheet name used to store Word block anchors in comments/suggestions/oks. */
 const WORD_SHEET = 'Document';
@@ -303,19 +304,45 @@ async function imagesHtmlFromFragment(fragmentXml, rels, zip, imageCounter) {
   return parts.join('');
 }
 
-async function blockFromParagraph(pXml, index, rels, zip, imageCounter) {
+function normalizeNumberLabel(numberLabel) {
+  if (!numberLabel) return null;
+  // Word often uses tab/space suffix; keep a single trailing space for reading view.
+  const core = String(numberLabel).replace(/[\t ]+$/g, '').replace(/\t/g, ' ').trim();
+  if (!core) return null;
+  return `${core} `;
+}
+
+function applyNumberPrefix(text, numberLabel) {
+  const label = normalizeNumberLabel(numberLabel);
+  if (!label) return text || '';
+  return `${label}${text || ''}`;
+}
+
+function numberSpanHtml(numberLabel) {
+  const label = normalizeNumberLabel(numberLabel);
+  if (!label) return '';
+  return `<span class="word-list-num">${escapeHtml(label)}</span>`;
+}
+
+async function blockFromParagraph(pXml, index, rels, zip, imageCounter, numbering) {
   const styleMatch =
     /<w:pStyle\b[^>]*\bw:val="([^"]+)"/i.exec(pXml) ||
     /<w:pStyle\b[^>]*\bw:val='([^']+)'/i.exec(pXml);
   const headingLevel = headingLevelFromStyle(styleMatch && styleMatch[1]);
+  const numberLabel = numbering ? numbering.nextLabel(pXml) : null;
   let text = textFromRuns(pXml);
   if (text.length > MAX_PARAGRAPH_CHARS) text = text.slice(0, MAX_PARAGRAPH_CHARS);
   const imagesHtml = await imagesHtmlFromFragment(pXml, rels, zip, imageCounter);
   const hasDrawing = /<w:drawing\b|<w:pict\b|<v:imagedata\b/i.test(pXml);
 
-  if (!text && !imagesHtml && !hasDrawing && !/<w:pPr\b/i.test(pXml)) {
+  if (!text && !numberLabel && !imagesHtml && !hasDrawing && !/<w:pPr\b/i.test(pXml)) {
     return null;
   }
+
+  const displayText = applyNumberPrefix(text, numberLabel).slice(
+    0,
+    MAX_PARAGRAPH_CHARS
+  );
 
   const tag =
     headingLevel === 0
@@ -324,24 +351,28 @@ async function blockFromParagraph(pXml, index, rels, zip, imageCounter) {
         ? `h${headingLevel}`
         : 'p';
 
+  const bodyHtml = escapeHtml(text).replace(/\n/g, '<br>');
+  const prefixed = `${numberSpanHtml(numberLabel)}${bodyHtml}`;
+
   let html;
-  if (text && imagesHtml) {
-    html = `<${tag}>${escapeHtml(text).replace(/\n/g, '<br>')}</${tag}>${imagesHtml}`;
-  } else if (imagesHtml && !text) {
+  if ((text || numberLabel) && imagesHtml) {
+    html = `<${tag}>${prefixed}</${tag}>${imagesHtml}`;
+  } else if (imagesHtml && !text && !numberLabel) {
     html = imagesHtml;
-  } else if (text) {
-    html = `<${tag}>${escapeHtml(text).replace(/\n/g, '<br>')}</${tag}>`;
+  } else if (text || numberLabel) {
+    html = `<${tag}>${prefixed}</${tag}>`;
   } else {
     html = `<${tag} class="empty-para">\u00a0</${tag}>`;
   }
 
-  const type = imagesHtml && !text ? 'image' : 'paragraph';
-  const id = blockId(index, text || imagesHtml || `empty-${index}`);
+  const type = imagesHtml && !text && !numberLabel ? 'image' : 'paragraph';
+  const id = blockId(index, displayText || imagesHtml || `empty-${index}`);
   return {
     id,
     index,
     type,
-    text,
+    text: displayText,
+    numberLabel: normalizeNumberLabel(numberLabel),
     headingLevel,
     html,
   };
@@ -413,10 +444,11 @@ async function blockFromTable(tblXml, index, rels, zip, imageCounter) {
 /**
  * @returns {Promise<{ paragraphs: Array<object> }>}
  */
-async function blocksFromDocument(xml, relsXml, zip) {
+async function blocksFromDocument(xml, relsXml, zip, numberingXml, stylesXml) {
   const bodyMatch = /<w:body\b[^>]*>([\s\S]*?)<\/w:body>/i.exec(xml);
   const body = bodyMatch ? bodyMatch[1] : xml;
   const rels = parseRelationships(relsXml);
+  const numbering = createNumberingResolver(numberingXml || '', stylesXml || '');
   const top = extractTopLevelBlocks(body);
   const paragraphs = [];
   const imageCounter = { count: 0 };
@@ -433,7 +465,14 @@ async function blocksFromDocument(xml, relsXml, zip) {
     if (item.kind === 'table') {
       block = await blockFromTable(item.xml, index, rels, zip, imageCounter);
     } else {
-      block = await blockFromParagraph(item.xml, index, rels, zip, imageCounter);
+      block = await blockFromParagraph(
+        item.xml,
+        index,
+        rels,
+        zip,
+        imageCounter,
+        numbering
+      );
       if (!block) {
         index -= 1;
         continue;
@@ -479,11 +518,17 @@ async function parseDocx(buffer) {
   const relsFile =
     zip.file('word/_rels/document.xml.rels') ||
     zip.file('/word/_rels/document.xml.rels');
+  const numberingFile =
+    zip.file('word/numbering.xml') || zip.file('/word/numbering.xml');
+  const stylesFile =
+    zip.file('word/styles.xml') || zip.file('/word/styles.xml');
 
   clearWordMedia();
   const xml = await docFile.async('string');
   const relsXml = relsFile ? await relsFile.async('string') : '';
-  return blocksFromDocument(xml, relsXml, zip);
+  const numberingXml = numberingFile ? await numberingFile.async('string') : '';
+  const stylesXml = stylesFile ? await stylesFile.async('string') : '';
+  return blocksFromDocument(xml, relsXml, zip, numberingXml, stylesXml);
 }
 
 module.exports = {
