@@ -115,20 +115,6 @@ function escapeHtml(text) {
     .replace(/"/g, '&quot;');
 }
 
-function startsWithTag(xml, i, localName) {
-  if (xml[i] !== '<') return false;
-  const tag = `w:${localName}`;
-  if (!xml.startsWith(tag, i + 1) && !xml.startsWith(`/${tag}`, i + 1)) {
-    // also allow unprefixed unlikely; stick to w:
-    if (!xml.startsWith(tag, i + 1)) return false;
-  }
-  const open = xml.startsWith(tag, i + 1);
-  if (!open) return false;
-  const after = i + 1 + tag.length;
-  const ch = xml[after];
-  return ch === '>' || ch === '/' || /\s/.test(ch || '');
-}
-
 /**
  * Find end index (exclusive) of an element starting at `start` (`<w:name ...>`).
  */
