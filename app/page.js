@@ -46,11 +46,11 @@ export default function Page() {
               Connecting…
             </span>
             <label className="upload-btn">
-              Upload .xlsx
+              Upload
               <input
                 id="file-input"
                 type="file"
-                accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                accept=".xlsx,.docx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
               />
             </label>
             <a id="download-link" className="ghost-btn" href="api/download" hidden>
@@ -93,12 +93,25 @@ export default function Page() {
           <section className="grid-pane">
             <div id="grid-wrap" className="grid-wrap">
               <p id="empty-state" className="empty">
-                Upload a multi-sheet <code>.xlsx</code> to begin the review.
+                Upload a multi-sheet <code>.xlsx</code> or a Word{' '}
+                <code>.docx</code> to begin the review.
               </p>
               <table id="sheet-grid" className="sheet-grid" hidden>
                 <thead></thead>
                 <tbody></tbody>
               </table>
+              <div id="word-wrap" className="word-wrap" hidden>
+                <aside
+                  id="word-outline"
+                  className="word-outline"
+                  aria-label="Outline"
+                ></aside>
+                <article
+                  id="word-doc"
+                  className="word-doc"
+                  aria-label="Document"
+                ></article>
+              </div>
             </div>
           </section>
 
@@ -106,7 +119,7 @@ export default function Page() {
             <div className="side-head">
               <h2>Review</h2>
               <p id="selection-label" className="muted">
-                Select a cell or row
+                Select a cell, row, or paragraph
               </p>
             </div>
 
@@ -161,20 +174,20 @@ export default function Page() {
 
             <div className="side-block">
               <h3>Line OK</h3>
-              <p className="hint">
+              <p id="row-ok-hint" className="hint">
                 Mark this row as OK for your review. Multiple reviewers can each
                 tick their own box.
               </p>
               <label className="check ok-check">
                 <input type="checkbox" id="row-ok-check" disabled />
-                This line is OK
+                <span id="row-ok-label">This line is OK</span>
               </label>
               <p id="row-ok-list" className="ok-list muted" aria-live="polite"></p>
             </div>
 
             <div className="side-block">
               <h3>Suggestion</h3>
-              <p className="hint">
+              <p id="suggestion-hint" className="hint">
                 Writes into the <strong>Suggestions</strong> column for the
                 selected row, attributed to you.
               </p>

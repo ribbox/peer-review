@@ -14,12 +14,16 @@ const {
   applySuggestionsToSheets,
   sheetsToBuffer,
 } = require('./workbook');
+const { parseDocx, WORD_SHEET } = require('./word');
 const {
   normalizeCategory,
   categoryTag,
   buildExportDocument,
   buildExportXlsx,
 } = require('./export');
+
+const DOCX_MIME =
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const MAX_JSON_BODY_BYTES = 8 * 1024;
@@ -195,9 +199,11 @@ async function loadDocument(force) {
     if (!(await store.hasWorkbook())) {
       cachedDoc = {
         hasDocument: false,
+        kind: meta.kind || 'workbook',
         filename: null,
         uploadedAt: null,
         sheets: [],
+        paragraphs: [],
         comments: meta.comments,
         suggestions: meta.suggestions,
         rowOks: meta.rowOks,
@@ -205,6 +211,32 @@ async function loadDocument(force) {
       return cachedDoc;
     }
     const buffer = await store.readWorkbookBuffer();
+    const kind =
+      meta.kind === 'word' || /\.docx$/i.test(meta.filename || '')
+        ? 'word'
+        : 'workbook';
+
+    if (kind === 'word') {
+      const parsed = await parseDocx(buffer);
+      if (!meta.sheets.length || meta.sheets[0].name !== WORD_SHEET) {
+        meta.sheets = [{ name: WORD_SHEET }];
+        meta.kind = 'word';
+        await store.saveMeta(meta);
+      }
+      cachedDoc = {
+        hasDocument: true,
+        kind: 'word',
+        filename: meta.filename,
+        uploadedAt: meta.uploadedAt,
+        sheets: [{ name: WORD_SHEET }],
+        paragraphs: parsed.paragraphs,
+        comments: meta.comments,
+        suggestions: meta.suggestions,
+        rowOks: meta.rowOks,
+      };
+      return cachedDoc;
+    }
+
     const parsed = await parseWorkbook(buffer);
     if (
       !meta.sheets.length ||
@@ -212,13 +244,16 @@ async function loadDocument(force) {
         parsed.sheets.map((s) => s.name).join('\0')
     ) {
       meta.sheets = parsed.sheets.map((s) => ({ name: s.name }));
+      meta.kind = 'workbook';
       await store.saveMeta(meta);
     }
     cachedDoc = {
       hasDocument: true,
+      kind: 'workbook',
       filename: meta.filename,
       uploadedAt: meta.uploadedAt,
       sheets: applySuggestionsToSheets(parsed.sheets, meta.suggestions),
+      paragraphs: [],
       comments: meta.comments,
       suggestions: meta.suggestions,
       rowOks: meta.rowOks,
@@ -249,7 +284,10 @@ async function ensureSeeded() {
     await store.saveWorkbookBuffer(
       buffer,
       data.filename || 'sample-review.xlsx',
-      parsed.sheets.map((s) => ({ name: s.name })),
+      {
+        kind: 'workbook',
+        sheets: parsed.sheets.map((s) => ({ name: s.name })),
+      },
       null
     );
     cachedDoc = null;
@@ -368,8 +406,12 @@ async function handleDownload(request) {
       return json(404, { error: 'No document uploaded' });
     }
     const doc = await loadDocument();
-    const buffer = await sheetsToBuffer(doc.sheets);
     const name = (doc.filename || 'workbook.xlsx').replace(/[^\w.\-]+/g, '_');
+    if (doc.kind === 'word') {
+      const raw = await store.readWorkbookBuffer();
+      return binary(200, raw, name, DOCX_MIME);
+    }
+    const buffer = await sheetsToBuffer(doc.sheets);
     return binary(200, buffer, name, XLSX_MIME);
   } catch (err) {
     return json(err.status || 500, { error: err.message || 'Download failed' });
@@ -458,16 +500,34 @@ async function handleUpload(request) {
       raw,
       request.headers.get('content-type')
     );
-    if (!/\.xlsx$/i.test(filename)) {
-      return json(400, { error: 'Only .xlsx files are supported' });
+    const isDocx = /\.docx$/i.test(filename);
+    const isXlsx = /\.xlsx$/i.test(filename);
+    if (!isDocx && !isXlsx) {
+      return json(400, { error: 'Only .xlsx or .docx files are supported' });
     }
-    const parsed = await parseWorkbook(buffer);
-    await store.saveWorkbookBuffer(
-      buffer,
-      filename,
-      parsed.sheets.map((s) => ({ name: s.name })),
-      nextOwner
-    );
+
+    if (isDocx) {
+      const parsed = await parseDocx(buffer);
+      await store.saveWorkbookBuffer(
+        buffer,
+        filename,
+        { kind: 'word', sheets: [{ name: WORD_SHEET }] },
+        nextOwner
+      );
+      // Touch cache with parsed paragraph count for logging clarity.
+      void parsed.paragraphs.length;
+    } else {
+      const parsed = await parseWorkbook(buffer);
+      await store.saveWorkbookBuffer(
+        buffer,
+        filename,
+        {
+          kind: 'workbook',
+          sheets: parsed.sheets.map((s) => ({ name: s.name })),
+        },
+        nextOwner
+      );
+    }
     cachedDoc = null;
     const doc = publicDocument(await loadDocument(true));
     return json(200, doc);

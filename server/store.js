@@ -35,6 +35,8 @@ function defaultMeta() {
     filename: null,
     uploadedAt: null,
     uploaderSub: null,
+    /** 'workbook' (.xlsx) or 'word' (.docx) */
+    kind: 'workbook',
     sheets: [],
     comments: [],
     suggestions: [],
@@ -53,9 +55,15 @@ function normalizeComment(comment) {
 }
 
 function normalizeMeta(parsed) {
+  const kind =
+    parsed.kind === 'word' ||
+    (typeof parsed.filename === 'string' && /\.docx$/i.test(parsed.filename))
+      ? 'word'
+      : 'workbook';
   return {
     ...defaultMeta(),
     ...parsed,
+    kind,
     comments: Array.isArray(parsed.comments)
       ? parsed.comments.map(normalizeComment)
       : [],
@@ -126,10 +134,30 @@ async function hasWorkbook() {
   return fs.existsSync(WORKBOOK_PATH);
 }
 
-async function saveWorkbookBuffer(buffer, filename, sheets, uploaderSub) {
+/**
+ * Persist uploaded bytes (xlsx or docx) and reset review annotations.
+ * @param {Buffer} buffer
+ * @param {string} filename
+ * @param {{ kind?: 'workbook'|'word', sheets?: Array<{name:string}> }} opts
+ * @param {string|null|undefined} uploaderSub
+ */
+async function saveWorkbookBuffer(buffer, filename, opts, uploaderSub) {
+  const sheets = Array.isArray(opts)
+    ? opts
+    : Array.isArray(opts && opts.sheets)
+      ? opts.sheets
+      : [];
+  const kind =
+    opts && opts.kind === 'word'
+      ? 'word'
+      : /\.docx$/i.test(filename || '')
+        ? 'word'
+        : 'workbook';
+
   const meta = await loadMeta();
   meta.filename = filename;
   meta.uploadedAt = new Date().toISOString();
+  meta.kind = kind;
   meta.sheets = sheets;
   if (uploaderSub !== undefined) {
     meta.uploaderSub = uploaderSub || null;
