@@ -467,6 +467,12 @@ textarea:disabled {
   line-height: 1.45;
 }
 
+.word-list-num {
+  font-variant-numeric: tabular-nums;
+  white-space: pre;
+  margin-right: 0.15em;
+}
+
 .word-para-body > h1 {
   font-size: 1.45rem;
 }
