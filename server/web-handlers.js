@@ -14,7 +14,7 @@ const {
   applySuggestionsToSheets,
   sheetsToBuffer,
 } = require('./workbook');
-const { parseDocx, WORD_SHEET } = require('./word');
+const { parseDocx, WORD_SHEET, getWordMedia } = require('./word');
 const {
   normalizeCategory,
   categoryTag,
@@ -735,6 +735,33 @@ async function handleSuggestions(request) {
   }
 }
 
+async function handleWordMedia(request, id) {
+  await ensureSeeded();
+  try {
+    const access = await accessMode(request);
+    if (access.mode === 'denied') return access.response;
+    const safeId = String(id || '').replace(/[^a-f0-9]/gi, '');
+    if (!safeId || safeId.length < 8) {
+      return json(404, { error: 'Not found' });
+    }
+    const item = getWordMedia(safeId);
+    if (!item) {
+      return json(404, { error: 'Media not found (re-upload the document)' });
+    }
+    return new Response(item.buffer, {
+      status: 200,
+      headers: {
+        'Content-Type': item.mime,
+        'Cache-Control': 'private, max-age=3600',
+      },
+    });
+  } catch (err) {
+    return json(err.status || 500, {
+      error: err.message || 'Media error',
+    });
+  }
+}
+
 async function handleRowOks(request) {
   await ensureSeeded();
   try {
@@ -804,6 +831,7 @@ module.exports = {
   handleComments,
   handleSuggestions,
   handleRowOks,
+  handleWordMedia,
   ensureSeeded,
   loadDocument,
   publicDocument,
